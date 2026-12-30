@@ -1,0 +1,114 @@
+# Runs a sample with a program of this computer, without a console window, and gives back
+# what it wrote. std/process would open one.
+
+@[Unsafe("hands Windows structures through raw pointers")]
+module app/run_code
+
+import std/file::{File}
+import std/process::{Process}
+import std/text
+import github.com/tuntii/kilim/kilim/win32::{wide}
+import app/lang::{t}
+import app/request::{Answer}
+
+@[Link("kernel32")]
+lib LibRunCode
+  fun CreateFileW(name : UInt16*, access : Int32, share : Int32, security : Void*, disposition : Int32, flags : Int32, template : Void*) : Void*
+  fun CreateProcessW(application : UInt16*, command_line : UInt16*, process_attributes : Void*, thread_attributes : Void*, inherit_handles : Int32, creation_flags : Int32, environment : Void*, current_directory : UInt16*, startup_info : Void*, process_information : Void*) : Int32
+  fun WaitForSingleObject(h_handle : Void*, dw_milliseconds : Int32) : Int32
+  fun TerminateProcess(process : Void*, exit_code : Int32) : Int32
+  fun CloseHandle(handle : Void*) : Int32
+end
+
+LONGEST_S = 60
+MOST = 1_000_000
+
+pub struct Job
+  # Its full path.
+  getter program : String
+  getter ending : String
+  getter text : String
+
+  def initialize(@program : String, @ending : String, @text : String)
+  end
+end
+
+# Where a program is; nil when it is not on this computer.
+pub def program_at(name : String) : String?
+  return nil if name.empty?
+  root = "#{ENV["SystemRoot"]? || "C:\\Windows"}\\System32"
+  # Windows' own come first, as Git brings another curl.
+  own = name == "powershell.exe" ? "#{root}\\WindowsPowerShell\\v1.0\\#{name}" : "#{root}\\#{name}"
+  return own if File.exists?(own)
+  (ENV["PATH"]? || "").split(';').each do |d|
+    folder = d.strip.gsub("\"", "").rstrip('\\')
+    # There Windows keeps a python.exe that only opens its shop.
+    next if folder.empty? || folder.downcase.includes?("windowsapps")
+    return "#{folder}\\#{name}" if File.exists?("#{folder}\\#{name}")
+  end
+  nil
+end
+
+pub def run_code(job : Job, id : Int32) : Answer
+  base = "#{ENV["TEMP"]? || "."}\\yokla-code-#{Process.pid}-#{id}"
+  file = "#{base}.#{job.ending}"
+  written_to = "#{base}.txt"
+  return Answer.new(0, "", "", t("The code could not be written to #{file}", "Kod #{file} dosyasına yazılamadı")) unless File.write?(file, job.text).nil?
+  options = case job.ending
+            when "conf" then "-q -K"
+            when "ps1"  then "-NoProfile -ExecutionPolicy Bypass -File"
+            when "py"   then "-X utf8"
+            when "go"   then "run"
+            else             ""
+            end
+  why = start(job.program, "\"#{job.program}\" #{options} \"#{file}\"", written_to)
+  text = File.read?(written_to)
+  # The token stands in it.
+  File.delete(file)
+  written = text.is_a?(String) ? text : ""
+  File.delete(written_to) if File.exists?(written_to)
+  written = "#{written[0, MOST]}\n…" if written.bytesize > MOST
+  Answer.new(why.empty? ? 200 : 0, "", "", "#{written.gsub("\r", "").rstrip}#{why.empty? ? "" : "\n#{why}"}".strip)
+end
+
+# "" when it ran to its end, else why not.
+def start(program : String, line : String, written_to : String) : String
+  none = Pointer(Void).new(0_u64)
+  # SECURITY_ATTRIBUTES: size, descriptor, and that a child gets the handle.
+  security = Array(UInt64).new(3, 0_u64)
+  security[0] = 24_u64
+  security[2] = 1_u64
+  # GENERIC_WRITE, FILE_SHARE_READ, CREATE_ALWAYS; then NUL for reading.
+  into = LibRunCode.CreateFileW(wide(written_to).to_unsafe, 0x4000_0000, 1, security.to_unsafe.as(Void*), 2, 0x80, none)
+  from = LibRunCode.CreateFileW(wide("NUL").to_unsafe, -2147483648, 3, security.to_unsafe.as(Void*), 3, 0, none)
+  startup = Array(UInt64).new(13, 0_u64) # STARTUPINFOW, its size first
+  startup[0] = 104_u64
+  startup[7] = 0x100_u64 << 32 # dwFlags at byte 60: STARTF_USESTDHANDLES
+  startup[10] = from.address
+  startup[11] = into.address
+  startup[12] = into.address
+  made = Array(UInt64).new(3, 0_u64) # PROCESS_INFORMATION: process, thread, their ids
+  # CREATE_NO_WINDOW
+  ok = LibRunCode.CreateProcessW(wide(program).to_unsafe, wide(line).to_unsafe, none, none, 1, 0x0800_0000, none, wide(ENV["TEMP"]? || ".").to_unsafe, startup.to_unsafe.as(Void*), made.to_unsafe.as(Void*))
+  LibRunCode.CloseHandle(into)
+  LibRunCode.CloseHandle(from)
+  return t("#{program} could not be started", "#{program} başlatılamadı") if ok == 0
+  process = Pointer(Void).new(made[0])
+  LibRunCode.CloseHandle(Pointer(Void).new(made[1]))
+  why = ""
+  waited = 0
+  while LibRunCode.WaitForSingleObject(process, 0) != 0
+    if sleep(50).is_a?(Cancelled)
+      why = t("Cancelled", "İptal edildi")
+    elsif (waited += 50) > LONGEST_S * 1000
+      why = t("Stopped after #{LONGEST_S} seconds", "#{LONGEST_S} saniye sonra durduruldu")
+    end
+    unless why.empty?
+      LibRunCode.TerminateProcess(process, 1)
+      LibRunCode.WaitForSingleObject(process, 2000)
+      break
+    end
+  end
+  LibRunCode.CloseHandle(process)
+  why
+end

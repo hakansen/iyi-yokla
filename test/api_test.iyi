@@ -1,0 +1,193 @@
+module test/api_test
+
+import std/base64::{Base64}
+import std/file::{File}
+import std/process::{Process}
+import github.com/tuntii/kilim/kilim/testing::{expect, expect_eq}
+import app/build::{prepare, Refused, path_names, with_field, field_text}
+import app/commands::{commands, StepKind}
+import app/model::{Folder, Route, Field}
+import app/openapi::{folder_from, merge, links_in}
+import app/request::{Ask, Answer}
+import app/store::{Store}
+import app/tokens::{tokens_in, ends_at, at_path}
+import app/vars::{filled, value_of, with_value, Missing}
+
+YAML_API = <<-Y
+  openapi: 3.0.0
+  info:
+    title: Shop
+  servers:
+    - url: https://{env}.shop.test/v1
+      variables:
+        env: {default: api}
+  security:
+    - bearer: []
+  paths:
+    /login:
+      post:
+        tags: [auth]
+        summary: Log in
+        security: []
+        requestBody:
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Login'}
+        responses: {200: {description: ok}}
+    /items/{id}:
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: integer}}
+      get:
+        tags: [items]
+        operationId: getItem
+        parameters:
+          - {name: sort, in: query, schema: {type: string, enum: [asc, desc], default: asc}}
+          - {name: tags, in: query, schema: {type: array, items: {type: string}}}
+          - {name: X-Access-Token, in: header, schema: {type: string}}
+  components:
+    securitySchemes:
+      bearer: {type: http, scheme: bearer, bearerFormat: JWT}
+      key: {type: apiKey, in: header, name: X-Key}
+    schemas:
+      Login:
+        type: object
+        required: [email]
+        properties:
+          email: {type: string, format: email}
+          age: {type: integer}
+          parent: {$ref: '#/components/schemas/Login'}
+  Y
+
+def shop : Folder
+  f = folder_from(YAML_API, "shop.yaml")
+  raise "not read" unless f
+  f
+end
+
+def made(f : Folder?, r : Route) : String
+  a = prepare(f, r)
+  a.is_a?(Ask) ? "#{a.method} #{a.url} | #{a.headers.gsub("\n", ", ")} | #{a.body}" : "- #{a.why}"
+end
+
+test "variables" do
+  vars = "base = https://a.test\nurl = {{base}}/x\nq = a\"b\nempty =\nuser = me\npassword = p"
+  expect_eq filled("{{url}}/{{ q }}", vars), "https://a.test/x/a\"b", "one in another"
+  expect_eq filled("{\"a\":\"{{q}}\"}", vars, true), "{\"a\":\"a\\\"b\"}", "safe in JSON"
+  m = filled("{{base}}{{empty}}", vars)
+  expect m.is_a?(Missing) && m.name == "empty", "an empty one is missing"
+  loop_ = filled("{{a}}", "a = {{a}}")
+  expect loop_.is_a?(Missing), "one that has itself in it ends"
+  expect_eq value_of(vars, "basic"), Base64.encode("me:p"), "for Basic"
+  expect_eq with_value("a = 1\nb = 2", "a", "x=y"), "a = x=y\nb = 2", "changed in its place"
+  expect_eq with_value("", "a", "1"), "a = 1", "the first one"
+end
+
+test "a YAML description becomes a folder" do
+  f = shop
+  expect_eq f.name, "Shop", "its title"
+  expect_eq value_of(f.vars, "base"), "https://api.shop.test/v1", "the server"
+  expect_eq f.auth, "Authorization: Bearer {{token}}\nX-Key: {{key}}", "how one says who one is"
+  expect_eq f.routes.map { |r| "#{r.tag} #{r.method} #{r.name}" }, ["auth POST Log in", "items GET getItem"], "the routes"
+  login = f.routes[0]
+  expect login.plain && login.body.includes?("\"email\": \"user@example.com\""), "a body with an example"
+  expect_eq login.fields.map { |x| "#{x.name} #{x.kind} #{x.required}" }, ["email string true", "age integer false", "parent object false"], "a field for each part"
+  item = f.routes[1]
+  expect_eq item.fields.map { |x| "#{x.place} #{x.name} #{x.value}" }, ["path id ", "query sort ", "query tags ", "header X-Access-Token "], "the parameters"
+  expect_eq item.fields[1].options, ["asc", "desc"], "to choose from"
+end
+
+test "where a page says its description is" do
+  page = "url: \"https://petstore.swagger.io/v2/swagger.json\", x: '/api/openapi.json', y: 'v1/swagger.json', z: 'swagger-ui.css'"
+  expect_eq links_in(page, "http://a.test/swagger/index.html"), ["http://a.test/api/openapi.json", "http://a.test/swagger/v1/swagger.json"], "on the same server only"
+end
+
+test "a number that is a variable" do
+  f = shop
+  f.vars = with_value(f.vars, "n", "7")
+  login = f.routes[0]
+  login.body = with_field("{}", Field.new("age", "body", "integer", value: "{{n}}")) || ""
+  expect made(f, login).ends_with?("{\n  \"age\": 7\n}"), "goes out as a number"
+end
+
+test "from fields to a request" do
+  f = shop
+  item = f.routes[1]
+  expect_eq made(f, item), "- Fill in id", "what is needed is asked for"
+  item.fields[0].value = "a/b"
+  item.fields[1].value = "desc"
+  item.fields[2].value = "x, y z"
+  expect_eq made(f, item), "GET https://api.shop.test/v1/items/a%2Fb?sort=desc&tags=x&tags=y%20z |  | ", "without a token yet"
+  f.vars = with_value(f.vars, "token", "abc")
+  expect made(f, item).includes?("| Authorization: Bearer abc |"), "with it"
+  expect !made(f, f.routes[0]).includes?("Bearer"), "not to the login"
+  item.url = "https://evil.test/{id}"
+  expect !made(f, item).includes?("abc"), "nor to another server"
+  item.url = "http://api.shop.test/{id}"
+  expect !made(f, item).includes?("abc"), "nor in the clear"
+  item.url = "{{nope}}/x"
+  expect_eq made(f, item), "- The variable nope has no value", "a variable nobody set"
+  expect_eq path_names("{{base}}/a/{x}/{y}?z={x}"), ["x", "y"], "the names in an address"
+  form = Route.new("", "", "POST", "a.test", "", "", "", [Field.new("a b", "form", value: "1&2")])
+  expect_eq made(nil, form), "POST a.test |  | a%20b=1%262", "a form"
+end
+
+test "fields and the body" do
+  b = with_field("{\"a\": 1, \"big\": 12345678901}", Field.new("a", "body", "integer", value: "5")) || ""
+  expect_eq field_text(b, "a"), "5", "set as a number"
+  expect b.includes?("\"a\": 5") && b.includes?("12345678901"), "the rest stays"
+  expect_eq with_field(b, Field.new("a", "body", "integer")), "{\n  \"big\": 12345678901\n}", "an empty one is left out"
+  expect with_field("[1]", Field.new("a", "body")).nil?, "a list has no fields"
+end
+
+test "tokens" do
+  jwt = "h.#{Base64.urlsafe_encode("{\"exp\":1800000000}").gsub("=", "")}.s"
+  found = ->(text : String) { tokens_in(Answer.new(200, "", "", text)) }
+  expect_eq found.call("{\"data\":{\"token\":\"other-token\",\"access_token\":\"#{jwt}\",\"refreshToken\":\"refresh-1\"}}"), [{"token", jwt}, {"refresh_token", "refresh-1"}], "the access token comes first"
+  expect_eq found.call("{\"JWT\":\"Bearer 12345678\"}"), [{"token", "12345678"}], "without the word before it"
+  expect_eq found.call("[{\"token\":\"12345678\"}]").size + found.call("{\"token\":\"no\"}").size + found.call("{\"csrf_token\":\"12345678\"}").size, 0, "what is no login"
+  expect_eq tokens_in(Answer.new(200, "", "Authorization: Bearer abcdefgh", "")), [{"token", "abcdefgh"}], "in a header"
+  expect_eq ends_at(jwt), 1_800_000_000_i64, "when it ends"
+  expect ends_at("a.b.c").nil? && ends_at("abc").nil?, "no JWT"
+  expect_eq at_path("{\"a\":[{\"b\":7}]}", "$.a[0].b"), "7", "a path"
+  expect at_path("{\"a\":1}", "$.a.b").nil?, "none"
+end
+
+test "commands" do
+  store = Store.new("no such file")
+  f = store.add(shop)
+  f.commands = "start: Log in > set id = $.id > wait 10 > get /items/{{id}}\n# not: this\nbad: GET /nope > wait x"
+  all = commands(f)
+  expect_eq all.map { |c| "#{c.name} #{c.steps.size} #{c.wrong}" }, ["start 4 ", "bad 0 no request GET /nope"], "read"
+  s = all[0].steps
+  expect_eq s.map { |x| x.kind }, [StepKind::Send, StepKind::Set, StepKind::Wait, StepKind::Send], "the steps"
+  expect_eq s[3].given, {"id" => "{{id}}"}, "a path field from the command"
+end
+
+test "kept in a file nobody else can read" do
+  file = "#{ENV["TEMP"]? || "."}\\yokla-#{Process.pid}\\folders.dat"
+  s = Store.new(file)
+  f = s.add(shop)
+  f.vars = with_value(f.vars, "token", "sırlı-token")
+  f.routes[0].watched = true
+  f.routes[1].fields[0].value = "5"
+  f.routes[1].rules = "status 200"
+  expect s.write && s.write, "written, also over the old one"
+  raw = File.read(file)
+  expect !raw.includes?("token") && !raw.includes?("Shop"), "not as plain text"
+  again = Store.new(file)
+  g = again.folders[0]
+  expect_eq value_of(g.vars, "token"), "sırlı-token", "read again"
+  expect g.routes[0].watched && g.routes[1].fields[0].value == "5" && g.routes[1].fields[1].options.size == 2, "all of it"
+  ids = g.routes.map { |r| r.id }
+  g.commands = "x: wait 1"
+  merge(g, shop)
+  again.number
+  expect_eq g.routes.map { |r| r.id }, ids, "the same requests after a new reading"
+  expect g.routes[1].fields[0].value == "5" && g.routes[1].rules == "status 200" && value_of(g.vars, "token") == "sırlı-token" && g.commands == "x: wait 1", "with what was filled in"
+  fresh = again.add(shop)
+  expect !ids.includes?(fresh.id) && !ids.includes?(fresh.routes[0].id), "new numbers for new ones"
+  File.write(file, "broken")
+  expect Store.new(file).folders.empty?, "a broken file"
+  expect_eq File.read("#{file}.bad"), "broken", "is kept beside it"
+  Process.run("cmd", ["/c", "rmdir", "/s", "/q", File.dirname(file)])
+end

@@ -1,0 +1,54 @@
+# What runs beside the window: sending requests and waiting for their answers.
+
+module app/worker
+
+import std/list::{List}
+import app/request::{perform, Answer, MAX_BODY}
+import app/run_code::{run_code}
+import app/screen::{Sent, News}
+
+# Of an API description; GitHub's has 11 MB.
+LARGEST = 40_000_000_i64
+
+# One request after the other; the number of the one under way in `stops` ends it.
+pub def answer_asks(asks : Channel(Sent), stops : Channel(Int32), news : Out) : Nil forall Out
+  loop do
+    s = asks.receive
+    break unless s.is_a?(Sent)
+    group do |h|
+      h.spawn(unit: :same) do
+        news.send(News.new(s, (j = s.job) ? run_code(j, s.id) : s.pause > 0 ? waited(s.pause) : perform(s.ask, s.errand.read? ? LARGEST : MAX_BODY)))
+        h.cancel_children
+        nil
+      end
+      h.spawn(unit: :same) do
+        loop do
+          id = stops.receive
+          break unless id.is_a?(Int32)
+          # An older number is of a request that had ended by then.
+          if id == s.id
+            h.cancel_children
+            break
+          end
+        end
+        nil
+      end
+    end
+  end
+end
+
+def waited(ms : Int32) : Answer
+  sleep ms
+  Answer.new(200, "", "", "")
+end
+
+# shortcut: a round goes out all at once, until somebody saves hundreds.
+pub def answer_rounds(rounds : Channel(List(Sent)), news : Out) : Nil forall Out
+  loop do
+    round = rounds.receive
+    break unless round.is_a?(List(Sent))
+    group do |h|
+      round.each { |s| h.spawn(unit: :new) { news.send(News.new(s, perform(s.ask))); nil } }
+    end
+  end
+end

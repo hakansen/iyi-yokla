@@ -1,0 +1,61 @@
+# What an answer has to be like, one rule on each line:
+#
+#     status 200        or 2xx
+#     time 500          milliseconds at most
+#     contains "ok"     spaces and line breaks do not count
+
+module app/rules
+
+import std/text
+import app/lang::{t}
+import app/request::{Ask, Answer}
+
+pub struct Verdict
+  getter rule : String
+  getter ok : Bool
+  # What was found instead.
+  getter why : String
+
+  def initialize(@rule : String, @ok : Bool, @why : String = "")
+  end
+
+  pub def line : String
+    ok ? "✓ #{@rule}" : "✗ #{@rule}  (#{@why})"
+  end
+end
+
+pub def judge(rules : String, a : Answer) : Array(Verdict)
+  lines = rules.split('\n').map { |l| l.strip }.reject { |l| l.empty? }
+  return lines.map { |l| Verdict.new(l, false, t("no answer", "yanıt yok")) } if a.status == 0
+  lines.map do |l|
+    name, _, rest = l.partition(' ')
+    want = rest.strip
+    case name.downcase
+    when "status" then Verdict.new(l, status?(want.downcase, a.status), a.status.to_s)
+    when "time"
+      most = want.to_i?
+      most ? Verdict.new(l, a.ms <= most, "#{a.ms} ms") : unknown(l)
+    when "contains"
+      want.empty? ? unknown(l) : Verdict.new(l, packed(a.text).includes?(packed(want)), t("not found", "bulunamadı"))
+    else unknown(l)
+    end
+  end
+end
+
+# Without rules every answer but an error is good.
+pub def good?(ask : Ask, a : Answer) : Bool
+  all = judge(ask.rules, a)
+  all.empty? ? a.status > 0 && a.status < 400 : all.all? { |v| v.ok }
+end
+
+def unknown(line : String) : Verdict
+  Verdict.new(line, false, t("write status 200, time 500 or contains text", "status 200, time 500 ya da contains metin yaz"))
+end
+
+def status?(want : String, got : Int32) : Bool
+  want.size == 3 && want.ends_with?("xx") ? want.starts_with?((got // 100).to_s) : want.to_i? == got
+end
+
+def packed(s : String) : String
+  s.split.join
+end

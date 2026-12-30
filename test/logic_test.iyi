@@ -1,0 +1,36 @@
+module test/logic_test
+
+import github.com/tuntii/kilim/kilim/testing::{expect, expect_eq}
+import app/curl::{curl}
+import app/json_parts::{parts}
+import app/request::{Ask, Answer}
+import app/rules::{judge, good?}
+
+def answer(status : Int32, text : String = "", ms : Int64 = 10_i64) : Answer
+  Answer.new(status, "", "", text, text.bytesize, ms)
+end
+
+test "rules" do
+  a = answer(204, "{\n  \"ok\": true\n}", 80_i64)
+  said = ->(rules : String) { judge(rules, a).map { |v| v.ok } }
+  expect_eq said.call("status 204\n\nstatus 2xx\nstatus 200\nstatus 3xx"), [true, true, false, false], "status"
+  expect_eq said.call("time 80\ntime 79\ntime soon"), [true, false, false], "time"
+  expect_eq said.call("contains {\"ok\":true}\ncontains no\ncontains"), [true, false, false], "contains"
+  expect_eq said.call("statsu 204"), [false], "a rule it does not know is not passed over"
+  expect good?(Ask.new("GET", "", "", ""), a) && !good?(Ask.new("GET", "", "", ""), answer(404)), "without rules"
+  expect good?(Ask.new("GET", "", "", "", "status 404"), answer(404)), "an error may be what is wanted"
+  expect !good?(Ask.new("GET", "", "", "", "time 500"), answer(0)), "no answer is never good"
+end
+
+test "a curl command" do
+  expect_eq curl(Ask.new("GET", "iyi.dev", "", "")), "curl 'https://iyi.dev'", "the shortest"
+  expect_eq curl(Ask.new("POST", "localhost:1/a", "A: b\n\nC: d", "it's")), "curl -X POST 'http://localhost:1/a' -H 'A: b' -H 'C: d' --data-raw 'it'\\''s'", "all of it, with the quote safe"
+end
+
+test "the parts of JSON" do
+  line = "  \"şey\\\"\": [\"a:\", -1.5e3, true]"
+  s = line.chars
+  got = parts(line).map { |p| "#{p.part} #{s[p.from...p.upto].join}" }
+  expect_eq got, ["Name \"şey\\\"\"", "Text \"a:\"", "Number -1.5e3", "Word true"], "each"
+  expect_eq parts("\"open\\").size, 1, "a line cut in a text"
+end

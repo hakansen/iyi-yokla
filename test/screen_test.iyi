@@ -1,0 +1,546 @@
+module test/screen_test
+
+import std/file::{File}
+import std/list::{List}
+import std/process::{Process}
+import github.com/tuntii/kilim/kilim/event::{KeyDown, TextInput, Key, Mods, MouseMove, MouseDown, MouseUp, MouseButton}
+import github.com/tuntii/kilim/kilim/menu::{MenuPopup}
+import github.com/tuntii/kilim/kilim/testing::{RecordCanvas, MemoryClipboard, expect, expect_eq}
+import github.com/tuntii/kilim/kilim/textbox::{Textbox}
+import github.com/tuntii/kilim/kilim/ui::{Ui}
+import github.com/hakansen/kilim-winlook/ui/dialog::{Dialog}
+import github.com/hakansen/kilim-winlook/ui/theme::{theme}
+import app/request::{Ask, Answer}
+import app/model::{Folder, Route}
+import app/screen::{Screen, Sent, News, Errand, Page, STYLE}
+import app/lang::{Lang}
+import app/settings::{Settings}
+import app/store::{Store}
+import app/vars::{value_of, with_value}
+
+class Made
+  getter sent : Array(Sent) = [] of Sent
+  getter stopped : Array(Int32) = [] of Int32
+  getter rounds : Array(Array(Sent)) = [] of Array(Sent)
+
+  def initialize
+  end
+end
+
+def screen_for(m : Made, file : String) : Screen
+  Screen.new(Store.new(file), ->(s : Sent) { m.sent << s; nil }, ->(id : Int32) { m.stopped << id; nil }, ->(l : List(Sent)) { m.rounds << l.to_a; nil })
+end
+
+# As if the user had typed it.
+def type(ui : Ui, box : Textbox, s : String) : Nil
+  ui.focus(box)
+  box.text = ""
+  ui.dispatch TextInput.new(s)
+end
+
+def window(app : Screen) : Ui
+  ui = Ui.new(app.root, RecordCanvas.new, MemoryClipboard.new)
+  ui.stylesheet = theme(extra: STYLE)
+  ui.resize(1040_f32, 700_f32)
+  app.ui = ui
+  ui.frame
+  ui
+end
+
+def answer(app : Screen, s : Sent, status : Int32, text : String) : Nil
+  app.hear(News.new(s, Answer.new(status, "", "", text, 0, 5_i64)))
+end
+
+test "sends once, cancels, shows the answer, and brings an earlier request back" do
+  m = Made.new
+  app = screen_for(m, "no such file")
+  ui = window(app)
+  type(ui, app.url, "a.test/1")
+  app.route.body = "one"
+  ui.focus(app.url)
+  ui.dispatch KeyDown.new(Key::Enter, Mods.new)
+  expect_eq m.sent.map { |s| s.ask.method }, ["GET"], "Enter sends"
+  app.submit
+  expect_eq m.sent.size, 1, "not again while it waits"
+  app.cancel
+  expect_eq m.stopped, [m.sent[0].id], "cancelled"
+  app.hear(News.new(m.sent[0], Answer.new(200, "OK", "", "late")))
+  expect app.answer.text.empty? && app.past.rows.empty?, "an answer after that is not taken"
+
+  app.route.rules = "status 200\ntime 5"
+  app.submit
+  app.hear(News.new(m.sent[1], Answer.new(200, "OK", "A: b", "{\n  \"a\": 1\n}", 2048, 12_i64)))
+  ui.frame
+  expect_eq app.status.text, "200 OK  ·  12 ms  ·  2 KB", "the result"
+  expect_eq app.verdict.text, "1/2 rules", "the rules"
+  expect app.judged.text.includes?("✗ time 5  (12 ms)"), "and which one does not"
+  expect app.answer.language.json?, "JSON has colours"
+  expect_eq app.answer_headers.text, "A: b", "the headers"
+  app.search.text = "\"a\""
+  expect app.answer.find("\"a\""), "found in it"
+
+  app.route.method = "POST"
+  type(ui, app.url, "a.test/2")
+  app.submit
+  app.hear(News.new(m.sent[2], Answer.new(0, "", "", "no network")))
+  expect_eq app.status.text, "No answer", "without an answer"
+  expect_eq app.past.rows.map { |r| "#{r.method} #{r.url} #{r.ok}" }, ["POST a.test/2 false", "GET a.test/1 false"], "newest first"
+  if go = app.past.on_open
+    go.call(app.past.rows[1].id)
+  end
+  expect_eq [app.url.text, app.body.text, app.rules.text], ["a.test/1", "one", "status 200\ntime 5"], "a click brings all of it back"
+  expect_eq app.method.selected, 0, "its method"
+end
+
+API = <<-J
+  {"openapi": "3.0.0", "info": {"title": "Shop"}, "servers": [{"url": "http://shop.test"}],
+   "components": {"securitySchemes": {"b": {"type": "http", "scheme": "bearer"}}},
+   "paths": {
+     "/login": {"post": {"tags": ["auth"], "summary": "Log in", "security": [], "requestBody": {"content": {"application/json": {"schema": {"type": "object", "required": ["user"], "properties": {"user": {"type": "string"}, "days": {"type": "integer"}}}}}}}},
+     "/items/{id}": {"get": {"tags": ["items"], "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer"}}, {"name": "sort", "in": "query", "schema": {"type": "string", "enum": ["up", "down"]}}]}},
+     "/items": {"post": {"tags": ["items"], "summary": "Add"}}}}
+  J
+
+test "an API from its address, its fields, its token and its commands" do
+  m = Made.new
+  app = screen_for(m, "no such file")
+  ui = window(app)
+  app.ask_for_api
+  expect ui.modal.is_a?(Dialog), "asks where it is"
+  ui.dispatch TextInput.new("shop.test/docs")
+  ui.dispatch KeyDown.new(Key::Enter, Mods.new)
+  expect ui.modal.nil?, "and closes"
+  expect_eq m.sent.map { |s| "#{s.errand} #{s.ask.url}" }, ["Read https://shop.test/docs"], "looks there"
+  answer(app, m.sent[0], 200, "<html>")
+  expect_eq m.sent[1].ask.url, "https://shop.test/docs/openapi.json", "then in the usual places"
+  answer(app, m.sent[1], 200, API)
+  ui.frame
+  expect_eq app.tree.rows.map { |r| "#{r.depth} #{r.method} #{r.url}" }, ["0  Shop", "1  auth", "2 POST /login", "1  items", "2 GET /items/{id}", "2 POST /items"], "the tree"
+  f = app.page.folder
+  raise "no folder" unless f
+
+  app.open_route(f.routes[0].id)
+  ui.frame
+  expect_eq app.form.boxes.size, 2, "a field for each part"
+  type(ui, app.form.boxes[0], "me")
+  type(ui, app.form.boxes[1], "7")
+  expect app.body.text.includes?("\"user\": \"me\"") && app.body.text.includes?("\"days\": 7"), "written into the body"
+  app.submit
+  answer(app, m.sent[2], 200, "{\"access_token\": \"abcdefgh\"}")
+  expect_eq value_of(f.vars, "token"), "abcdefgh", "the token is kept"
+  expect app.page.vars.text.includes?("token = abcdefgh") && app.page.auth.boxes[0].text == "abcdefgh", "and shown"
+
+  app.open_route(f.routes[1].id)
+  app.submit
+  expect_eq m.sent.size, 3, "not without what is needed"
+  expect_eq app.status.text, "Fill in id", "which it says"
+  ui.frame
+  type(ui, app.form.boxes[0], "5")
+  type(ui, app.form.boxes[1], "down")
+  expect_eq app.target.text, "→ http://shop.test/items/5?sort=down", "what will be sent"
+  app.submit
+  expect m.sent[3].ask.headers.includes?("Authorization: Bearer abcdefgh"), "with the token"
+  answer(app, m.sent[3], 200, "{}")
+
+  f.commands = "go: POST /items > set id = $.id > wait 20 > GET /items/{{id}} > GET /items/9"
+  app.run_named("go")
+  answer(app, m.sent[4], 201, "{\"id\": 42}")
+  expect_eq m.sent[5].pause, 20, "waits"
+  answer(app, m.sent[5], 200, "")
+  expect_eq m.sent[6].ask.url, "http://shop.test/items/42?sort=down", "with what the answer had"
+  answer(app, m.sent[6], 404, "")
+  expect_eq m.sent.size, 7, "stops where it fails"
+  expect app.page.log.text.includes?("✗ GET /items/42  404"), "and says so"
+  expect_eq f.routes[1].fields[0].value, "5", "the request itself keeps its own"
+  app.run_named("go")
+  app.cancel
+  answer(app, m.sent[7], 201, "{\"id\": 1}")
+  expect_eq m.sent.size, 8, "nothing more after a cancel"
+
+  type(ui, app.filter, "log")
+  expect_eq app.tree.rows.map { |r| r.url }, ["Shop", "auth", "/login"], "found by its name"
+  app.remove_folder(f)
+  expect_eq app.tree.rows.size, 0, "removed"
+  expect app.route.id == 0, "also from the screen"
+end
+
+test "an address with names, saving, watching" do
+  file = "#{ENV["TEMP"]? || "."}\\yokla-screen-#{Process.pid}\\folders.dat"
+  m = Made.new
+  app = screen_for(m, file)
+  ui = window(app)
+  app.save
+  expect app.tree.rows.empty?, "not without an address"
+  type(ui, app.url, "a.test/{id}")
+  expect_eq app.form.boxes.size, 1, "a field for the name"
+  type(ui, app.form.boxes[0], "1")
+  app.save
+  expect_eq app.tree.rows.size, 2, "in a folder of its own"
+  app.save
+  expect_eq app.watched.rows.size, 1, "now watched"
+  app.fresh
+  app.route.method = "DELETE"
+  type(ui, app.url, "b.test")
+  app.save
+  app.watch(app.route)
+  expect_eq app.watched.rows.size, 1, "DELETE cannot be"
+  app.look(Page::Checks)
+  ui.frame
+  app.tick(1000_i64, 0_i64)
+  expect m.rounds.empty?, "nothing by itself at first"
+  app.every.selected = 1
+  app.tick(1000_i64, 0_i64)
+  expect_eq m.rounds.map { |r| r.map { |s| s.ask.url } }, [["a.test/1"]], "sent as filled in"
+  app.tick(2000_i64, 0_i64)
+  expect_eq m.rounds.size, 1, "not before the last ones are back"
+  answer(app, m.rounds[0][0], 200, "")
+  app.unsay
+  app.tick(1010_i64, 0_i64)
+  expect_eq m.rounds.size, 1, "nor too early"
+  app.tick(1030_i64, 0_i64)
+  answer(app, m.rounds[1][0], 500, "")
+  ui.frame
+  expect app.said.visible, "the user is told that it changed"
+  expect_eq app.summary.text, "0 well, 1 not", "the sum"
+  again = Store.new(file)
+  expect again.folders[0].routes.map { |r| r.watched } == [true, false], "kept on the disk"
+  app.about
+  expect ui.modal.is_a?(Dialog), "the info dialog"
+  Process.run("cmd", ["/c", "rmdir", "/s", "/q", File.dirname(file)])
+end
+
+test "the folder's rows, cards and steps write its text" do
+  m = Made.new
+  app = screen_for(m, "no such file")
+  ui = window(app)
+  app.read_from("shop.test/x.json", nil)
+  answer(app, m.sent[0], 200, API)
+  ui.frame
+  f = app.page.folder
+  raise "no folder" unless f
+
+  vars = app.page.vars
+  expect_eq vars.boxes.map { |b| b.text }, ["base", "http://shop.test", "token", ""], "a row for each variable"
+  vars.add
+  ui.frame
+  type(ui, vars.boxes[4], "city")
+  type(ui, vars.boxes[5], "a = b")
+  expect_eq f.vars, "base = http://shop.test\ntoken =\ncity = a = b", "a new one"
+  f.vars = "# note\nx = 1"
+  app.page.show(f)
+  ui.frame
+  type(ui, vars.boxes[1], "2")
+  expect_eq f.vars, "# note\nx = 2", "a comment stays"
+
+  auth = app.page.auth
+  app.page.look_at(1)
+  ui.frame
+  type(ui, auth.boxes[0], "secret-1")
+  expect_eq value_of(f.vars, "token"), "secret-1", "a card fills its variable"
+  auth.add_key
+  ui.frame
+  type(ui, auth.boxes[1], "X-Key")
+  type(ui, auth.boxes[2], "k1")
+  expect_eq f.auth, "Authorization: Bearer {{token}}\nX-Key: {{api_key}}", "a key's header"
+  expect_eq value_of(f.vars, "api_key"), "k1", "and its value"
+  auth.remove(0)
+  expect_eq f.auth, "X-Key: {{api_key}}", "removed"
+  app.page.look_at(0)
+  expect vars.text.includes?("api_key = k1"), "the variables show it too"
+
+  cards = app.page.cards
+  app.page.look_at(2)
+  cards.add
+  ui.frame
+  expect_eq f.commands, "command: POST /login", "a new command has a step"
+  type(ui, cards.boxes[0], "go")
+  f.commands = "# note\ngo: GET /items/{id} > set id = $.id > wait 5 > GET /gone"
+  app.page.show(f)
+  ui.frame
+  expect_eq cards.boxes.map { |b| b.text }, ["go", "", "id", "$.id", "5"], "a field for each part"
+  type(ui, cards.boxes[1], "{{id}}")
+  type(ui, cards.boxes[3], "$.a.id")
+  type(ui, cards.boxes[4], "7")
+  expect_eq f.commands, "# note\ngo: GET /items/{{id}} > set id = $.a.id > wait 7 > GET /gone", "written back, with what it does not know"
+
+  app.look(Page::Request)
+  if x = app.asking
+    x.pick(3)
+    ui.frame
+    app.rules.add
+    ui.frame
+  end
+  type(ui, app.rules.boxes[0], "2xx")
+  expect_eq app.route.rules, "status 2xx", "a rule"
+  if x = app.asking
+    x.pick(2)
+    ui.frame
+    app.headers.add
+    ui.frame
+  end
+  n = app.headers.boxes.size
+  type(ui, app.headers.boxes[n - 2], "X-A")
+  type(ui, app.headers.boxes[n - 1], "b: c")
+  expect app.route.headers.ends_with?("X-A: b: c"), "a header"
+end
+
+test "a selection becomes a variable, the body is checked, and code runs" do
+  m = Made.new
+  app = screen_for(m, "no such file")
+  ui = window(app)
+  app.write_address("a.test/login")
+  app.submit
+  answer(app, m.sent[0], 200, "{\n  \"access\": \"t-1\"\n}")
+  ui.frame
+  expect !app.assign.visible, "nothing is selected"
+  ui.focus(app.answer)
+  app.answer.select(15, 19)
+  ui.dispatch KeyDown.new(Key::Right, Mods.new(shift: true))
+  ui.dispatch KeyDown.new(Key::Left, Mods.new(shift: true))
+  expect_eq app.answer.selected_text, "t-1\"", "the value with a quote too many"
+  expect app.assign.visible, "a button for it"
+  app.ask_for_name
+  ui.frame
+  box = ui.focused
+  expect_eq box.is_a?(Textbox) ? box.text : "", "access", "named after its key"
+  ui.dispatch KeyDown.new(Key::Enter, Mods.new)
+  expect_eq (f = app.page.folder) ? value_of(f.vars, "access") : "", "t-1", "set"
+  expect !app.assign_to("a b", "x"), "no name"
+
+  if x = app.asking
+    x.pick(1)
+  end
+  ui.frame
+  ui.focus(app.body)
+  ui.dispatch TextInput.new("{\"a\":[1}")
+  expect app.body_flaw.visible && app.body_flaw.text.starts_with?("1:8"), "where it is wrong"
+  expect_eq app.tidy.disabled, true, "and is not laid out"
+  app.body.text = "{\"a\":{{access}}}"
+  app.beautify
+  expect_eq app.route.body, "{\n  \"a\": {{access}}\n}", "laid out"
+  expect !app.body_flaw.visible, "nothing wrong"
+
+  app.show_code(true)
+  ui.frame
+  expect app.panel.code.text.includes?("t-1") && !app.panel.code.text.includes?("{{"), "the code has the values"
+  app.run_sample
+  expect m.sent[1].errand.code?, "runs"
+  answer(app, m.sent[1], 200, "[1]")
+  expect_eq app.panel.output.text, "[1]", "what it wrote"
+  app.look(Page::Checks)
+  expect !app.panel.root.visible, "it belongs to the request"
+end
+
+test "what happened is told in the status bar for some seconds, and can be undone there" do
+  m = Made.new
+  file = "#{ENV["TEMP"]? || "."}/yokla-said-#{Process.pid}.dat"
+  app = screen_for(m, file)
+  ui = window(app)
+  heard = [] of String
+  ui.announcer = ->(x : String) { heard << x; nil }
+  app.write_address("a.test/kept")
+  app.save
+  expect_eq heard.size, 1, "a screen reader is told too"
+  expect app.said.visible && !app.counts.visible, "told in place of the counts"
+  5.times { app.tick(1_i64, 0_i64) }
+  expect !app.said.visible && app.counts.visible, "gone by itself"
+  f = app.page.folder
+  if f
+    app.remove_route(f, f.routes[0])
+    expect_eq f.routes.size, 0, "removed"
+    ui.frame
+    r = app.said_action.bounds
+    ui.dispatch MouseDown.new(r.x + 5, r.y + 5, MouseButton::Left)
+    ui.dispatch MouseUp.new(r.x + 5, r.y + 5, MouseButton::Left)
+    expect_eq f.routes.size, 1, "undone"
+    app.remove_route(f, f.routes[0])
+    ui.frame
+    r = app.said.bounds
+    ui.dispatch MouseDown.new(r.x + 5, r.y + 5, MouseButton::Left)
+    ui.dispatch MouseUp.new(r.x + 5, r.y + 5, MouseButton::Left)
+    expect !app.said.visible && f.routes.empty?, "a click only closes it"
+  end
+  expect_eq ui.toasts.size, 0, "nothing lies over the window"
+  File.delete(file)
+end
+
+test "each open request has its tab, with its own answer" do
+  m = Made.new
+  file = "#{ENV["TEMP"]? || "."}/yokla-tabs-#{Process.pid}.dat"
+  app = screen_for(m, file)
+  ui = window(app)
+  names = -> { app.tabs.tabs.map { |x| "#{x.method} #{x.name}" } }
+  click = ->(x : Float32, y : Float32) { ui.dispatch MouseDown.new(x, y, MouseButton::Left); ui.dispatch MouseUp.new(x, y, MouseButton::Left); ui.frame; nil }
+  app.write_address("a.test/1")
+  app.fresh
+  app.write_address("a.test/2")
+  expect_eq names.call, ["GET a.test/1", "GET a.test/2"], "two tabs"
+  app.fresh
+  app.fresh
+  expect_eq app.tabs.tabs.size, 3, "an empty one is used again"
+  app.pick_tab(0)
+  app.submit
+  expect_eq app.status.text, "Waiting…", "sent from the first"
+  ui.frame
+  r = app.tabs.tab_rect(1)
+  click.call(r.x + 5, r.y + 5)
+  expect_eq [app.url.text, app.status.text], ["a.test/2", ""], "a click changes the tab"
+  answer(app, m.sent[0], 200, "one")
+  expect_eq app.answer.text, "", "the answer of another is not shown here"
+  app.pick_tab(0)
+  expect_eq app.answer.text, "one", "but in its own"
+  app.save
+  app.close_tab
+  expect_eq names.call, ["GET a.test/2", "GET New request"], "closed"
+  ui.frame
+  r = app.tabs.tab_rect(0)
+  click.call(r.x + r.w - 10, r.y + 10)
+  expect_eq names.call, ["GET New request"], "with its cross"
+  expect app.said.visible, "it was not saved"
+  r = app.said_action.bounds
+  click.call(r.x + 5, r.y + 5)
+  expect_eq app.url.text, "a.test/2", "and comes back"
+  f = app.page.folder
+  if f
+    kept = f.routes[0]
+    app.open_route(kept.id)
+    n = app.tabs.tabs.size
+    app.open_route(kept.id)
+    expect_eq app.tabs.tabs.size, n, "a saved one opens once"
+    app.remove_route(f, kept)
+    expect_eq app.tabs.tabs.size, n - 1, "removed with its tab"
+  end
+  4.times { app.close_tab }
+  ui.frame
+  expect_eq app.tabs.tabs.size, 0, "all of them close"
+  expect (e = app.nothing) ? e.visible : false, "and it says what to do"
+  app.submit
+  app.save
+  app.beautify
+  app.ask_for_name
+  expect_eq m.sent.size, 1, "nothing is sent then"
+  r = app.tabs.add_rect
+  click.call(r.x + 5, r.y + 5)
+  expect_eq names.call, ["GET New request"], "the + opens one"
+  expect (e = app.nothing) ? !e.visible : false, "in place of the text"
+  app.close_tab
+  app.to_address
+  expect_eq app.tabs.tabs.size, 1, "so does Ctrl+L"
+  File.delete(file) if File.exists?(file)
+end
+
+test "a new folder asks for its name, and folders are dragged into order" do
+  m = Made.new
+  file = "#{ENV["TEMP"]? || "."}/yokla-folders-#{Process.pid}.dat"
+  app = screen_for(m, file)
+  ui = window(app)
+  names = -> { app.tree.rows.select { |r| r.depth == 0 }.map { |r| r.url } }
+  app.new_folder
+  ui.dispatch KeyDown.new(Key::Enter, Mods.new)
+  expect names.call.empty?, "not without a name"
+  ui.dispatch TextInput.new("One")
+  ui.dispatch KeyDown.new(Key::Enter, Mods.new)
+  expect_eq names.call, ["One"], "made"
+  ["Two", "Three"].each do |n|
+    app.new_folder
+    ui.dispatch TextInput.new(n)
+    ui.dispatch KeyDown.new(Key::Enter, Mods.new)
+  end
+  # One with a request in it, so its lines are of another height.
+  app.fresh
+  app.write_address("a.test/3")
+  app.save
+  ui.frame
+  drag = ->(from : Float32, to : Float32) do
+    b = app.tree.bounds
+    ui.dispatch MouseDown.new(b.x + 60, b.y + from, MouseButton::Left)
+    ui.dispatch MouseMove.new(b.x + 60, b.y + from + 8)
+    ui.dispatch MouseMove.new(b.x + 60, b.y + to)
+    ui.frame
+    ui.dispatch MouseMove.new(b.x + 60, b.y + to)
+    nil
+  end
+  drop = ->(to : Float32) { ui.dispatch MouseUp.new(app.tree.bounds.x + 60, app.tree.bounds.y + to, MouseButton::Left); ui.frame; nil }
+  # Lines of 28: One, Two, Three and its request.
+  drag.call(70_f32, 3_f32)
+  drop.call(3_f32)
+  expect_eq names.call, ["Three", "One", "Two"], "to the top"
+  drag.call(14_f32, 150_f32)
+  drop.call(150_f32)
+  expect_eq names.call, ["One", "Two", "Three"], "below the last"
+  drag.call(14_f32, 50_f32)
+  ui.dispatch KeyDown.new(Key::Escape, Mods.new)
+  drop.call(50_f32)
+  expect_eq names.call, ["One", "Two", "Three"], "Escape leaves them"
+  drag.call(100_f32, 3_f32)
+  drop.call(3_f32)
+  expect_eq names.call, ["One", "Two", "Three"], "a request is not dragged"
+  app.tick(1_i64, 0_i64)
+  expect_eq Store.new(file).folders.map { |f| f.name }, ["One", "Two", "Three"], "kept"
+  f = app.tree.rows[0]
+  g = Store.new(file).folder(f.id)
+  expect !g.nil?, "with its number"
+  app.rename_folder(app.page.folder || Folder.new(""))
+  ui.dispatch TextInput.new("Last")
+  ui.dispatch KeyDown.new(Key::Enter, Mods.new)
+  expect_eq names.call, ["One", "Two", "Last"], "renamed"
+  File.delete(file) if File.exists?(file)
+end
+
+test "the settings are kept, and another language takes over what is open" do
+  m = Made.new
+  file = "#{ENV["TEMP"]? || "."}/yokla-settings-#{Process.pid}.json"
+  expect !Settings.load(file).turkish, "English at first"
+  File.write?(file, "{\"turkish\":1,\"theme\":\"pink\",\"size\":9000,\"place\":[1,2,\"x\",4]}")
+  odd = Settings.load(file)
+  expect_eq [odd.turkish.to_s, odd.theme, odd.size.to_s, odd.place.size.to_s], ["false", "system", "100", "0"], "odd values are not taken"
+  s = Settings.new
+  a = Screen.new(Store.new("no such file"), ->(x : Sent) { m.sent << x; nil }, ->(id : Int32) { nil }, ->(l : List(Sent)) { nil }, s)
+  ui = window(a)
+  told = 0
+  a.choices.on_change = -> { told += 1; nil }
+  a.look(Page::Settings)
+  ui.frame
+  [a.choices.language, a.choices.theme, a.choices.size].each do |d|
+    ui.focus(d)
+    ui.dispatch KeyDown.new(Key::Down, Mods.new)
+    ui.dispatch KeyDown.new(Key::Enter, Mods.new)
+  end
+  expect_eq [s.turkish.to_s, s.theme, s.size.to_s, told.to_s], ["true", "light", "110", "3"], "chosen"
+  s.place = [-1500, 20, -300, 800]
+  s.maximized = true
+  expect s.write(file), "written"
+  b = Settings.load(file)
+  expect_eq [b.turkish.to_s, b.theme, b.size.to_s], ["true", "light", "110"], "and read again"
+  expect_eq b.place, [-1500, 20, -300, 800], "the place too"
+  expect b.maximized, "and that it was maximized"
+  File.delete(file)
+
+  a.write_address("a.test/1")
+  a.submit
+  answer(a, m.sent[0], 200, "one")
+  a.fresh
+  a.write_address("a.test/2")
+  Lang.turkish = true
+  c = screen_for(m, "no such file")
+  window(c)
+  c.take_over(a)
+  expect_eq [c.url.text, c.send.text], ["a.test/2", "Gönder"], "the same request in Turkish"
+  c.pick_tab(0)
+  expect_eq c.answer.text, "one", "with its answer"
+  Lang.turkish = false
+end
+
+test "help opens on the subject of the page" do
+  a = screen_for(Made.new, "no such file")
+  ui = window(a)
+  {Page::Checks => 6, Page::Folder => 1, Page::Request => 0}.each do |page, topic|
+    a.look(page)
+    a.help
+    ui.frame
+    expect_eq a.guide.tabs.selected, topic, page.to_s
+  end
+  a.guide.tabs.selected = 4
+  a.help
+  expect_eq a.guide.tabs.selected, 4, "asked again it stays where it is"
+end

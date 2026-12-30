@@ -1,0 +1,195 @@
+# A folder's ways to say who one is, one card each. The cards write the header lines and the
+# variables of the folder themselves.
+
+module app/sign_in
+
+import std/text
+import github.com/tuntii/kilim
+import github.com/tuntii/kilim/kilim/box::{Box}
+import github.com/tuntii/kilim/kilim/label::{Label}
+import github.com/tuntii/kilim/kilim/textbox::{Textbox}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import app/lang::{t}
+import app/middle::{middle}
+import app/model::{Folder}
+import app/tokens::{ends_at}
+import app/vars::{value_of, with_value}
+import github.com/hakansen/kilim-winlook/ui/button::{button, ButtonVariant}
+import github.com/hakansen/kilim-winlook/ui/icon::{icon_button, CLOSE}
+
+BEARER = "Authorization: Bearer {{token}}"
+BASIC = "Authorization: Basic {{basic}}"
+
+pub class SignIn
+  getter column : Box
+  getter boxes : Array(Textbox) = [] of Textbox
+  getter token : Label
+  @folder : Folder? = nil
+  @seen : String = ""
+
+  def initialize(@on_change : -> Nil)
+    @token = Kilim.label("", muted: true)
+    @column = Kilim.column([] of Widget, spacing: 10, style: "padding 10 12 10 10")
+  end
+
+  pub def show(f : Folder) : Nil
+    @folder = f
+    now = state(f)
+    return if now == @seen
+    @seen = now
+    build(f)
+  end
+
+  def state(f : Folder) : String
+    "#{f.id}\n#{f.auth}\n#{f.vars}"
+  end
+
+  def lines(f : Folder) : Array(String)
+    f.auth.split('\n').map { |l| l.strip }.reject { |l| l.empty? }
+  end
+
+  def build(f : Folder) : Nil
+    @column.clear
+    @boxes.clear
+    @token = Kilim.label("", muted: true)
+    @column.add(Kilim.label(t("Goes with every request of this folder, to the server of the base variable only. What is left empty is not sent.", "Bu klasörün her isteğine eklenir, yalnızca base değişkenindeki sunucuya gider. Boş bırakılan gönderilmez."), wrap: true, muted: true))
+    all = lines(f)
+    all.each_with_index { |l, i| @column.add(card_for(f, l, i)) }
+    adds = [] of Widget
+    adds << button(t("+ Bearer token", "+ Bearer token"), ButtonVariant::Outline) { add(BEARER, ["token"]) } unless all.includes?(BEARER)
+    adds << button(t("+ User and password", "+ Kullanıcı adı ve parola"), ButtonVariant::Outline) { add(BASIC, ["user", "password"]) } unless all.includes?(BASIC)
+    adds << button(t("+ API key", "+ API anahtarı"), ButtonVariant::Outline) { add_key }
+    @column.add(Kilim.row(adds, spacing: 6))
+    tell_token(0_i64)
+  end
+
+  def card_for(f : Folder, l : String, i : Int32) : Widget
+    if l == BEARER
+      return card(i, t("Bearer token or JWT", "Bearer token ya da JWT"), @token, [field("Token", bound(f, "token", t("Comes by itself after a login, or paste it here", "Girişten sonra kendisi gelir, istersen buraya yapıştır")))])
+    elsif l == BASIC
+      return card(i, t("User and password", "Kullanıcı adı ve parola"), nil, [
+        field(t("User", "Kullanıcı adı"), bound(f, "user", "")),
+        field(t("Password", "Parola"), bound(f, "password", "", secret: true)),
+      ])
+    end
+    query = l.starts_with?("?")
+    name, _, value = (query ? l.lchop('?') : l).partition(query ? '=' : ':')
+    value = value.strip
+    var = value.starts_with?("{{") && value.ends_with?("}}") && !value.lchop('{').lchop('{').includes?("{{") ? value[2...-2].strip : ""
+    place = Kilim.dropdown([t("Header", "Başlık"), t("Address (?name=)", "Adres (?ad=)")], query ? 1 : 0, on_change: ->(n : Int32) { rewrite(i, line(n == 1, name.strip, value)); nil }, sizing: Kilim.fill)
+    place.spoken_name = t("Sent in", "Nerede gönderilsin")
+    named = box(name.strip, "X-API-Key", t("Name", "Ad")) { |s| quietly(i, line(place.selected == 1, s, value)) }
+    worth = var.empty? ? box(value, "", t("Value", "Değer")) { |s| value = s; quietly(i, line(place.selected == 1, named.text, s)) } : bound(f, var, "")
+    card(i, var.empty? ? t("Header", "Başlık") : t("API key", "API anahtarı"), nil, [field(t("Name", "Ad"), named), field(t("Value", "Değer"), worth), field(t("Sent in", "Yeri"), place)])
+  end
+
+  def line(query : Bool, name : String, value : String) : String
+    n = name.gsub(":", "").gsub("=", "").strip
+    query ? "?#{n}=#{value}" : "#{n}: #{value}"
+  end
+
+  def card(i : Int32, title : String, more : Widget?, fields : Array(Widget)) : Widget
+    head = [Kilim.label(title, classes: "place"), Kilim.row(sizing: Kilim.fill)] of Widget
+    head << more if more
+    head << icon_button(CLOSE, t("Remove #{title}", "Sil: #{title}")) { remove(i) }
+    all = [middle(head)] of Widget
+    fields.each { |w| all << w }
+    Kilim.panel(all, classes: "way")
+  end
+
+  def field(name : String, w : Widget) : Widget
+    l = Kilim.label(name)
+    l.sizing = Kilim.fixed(120_f32)
+    middle([l, w] of Widget)
+  end
+
+  def box(value : String, hint : String, name : String, secret : Bool = false, &on : String -> Nil) : Textbox
+    put = ->(s : String) { on.call(s); nil }
+    b = secret ? Kilim.password(hint, on_change: put).as(Textbox) : Kilim.textbox(hint, on_change: put).as(Textbox)
+    b.text = value
+    b.spoken_name = name
+    @boxes << b
+    b
+  end
+
+  # A field that is one of the folder's variables.
+  def bound(f : Folder, var : String, hint : String, secret : Bool = false) : Textbox
+    box(value_of(f.vars, var) || "", hint, var, secret) do |s|
+      f.vars = with_value(f.vars, var, s.strip)
+      @seen = state(f)
+      tell_token(0_i64)
+      @on_change.call
+    end
+  end
+
+  def set(i : Int32, l : String) : Nil
+    return unless f = @folder
+    all = lines(f)
+    all[i] = l
+    f.auth = all.join("\n")
+  end
+
+  # While the user types: the fields stay as they are.
+  def quietly(i : Int32, l : String) : Nil
+    return unless f = @folder
+    set(i, l)
+    @seen = state(f)
+    @on_change.call
+  end
+
+  def rewrite(i : Int32, l : String) : Nil
+    set(i, l)
+    again
+  end
+
+  def again : Nil
+    return unless f = @folder
+    show(f)
+    @on_change.call
+  end
+
+  pub def remove(i : Int32) : Nil
+    return unless f = @folder
+    all = lines(f)
+    all.delete_at(i)
+    f.auth = all.join("\n")
+    again
+  end
+
+  pub def add(l : String, vars : Array(String)) : Nil
+    return unless f = @folder
+    f.auth = (lines(f) << l).join("\n")
+    vars.each { |n| f.vars = with_value(f.vars, n, "") if value_of(f.vars, n).nil? }
+    again
+  end
+
+  pub def add_key : Nil
+    return unless f = @folder
+    var = "api_key"
+    n = 2
+    while f.auth.includes?("{{#{var}}}")
+      var = "api_key_#{n}"
+      n += 1
+    end
+    add("X-API-Key: {{#{var}}}", [var])
+  end
+
+  # *now* is in seconds since 1970; 0 leaves the time out.
+  pub def tell_token(now : Int64) : Nil
+    return unless f = @folder
+    v = value_of(f.vars, "token") || ""
+    left = now > 0 && (e = ends_at(v)) ? e - now : nil
+    text = if v.empty?
+             t("No token yet", "Henüz token yok")
+           elsif left.nil?
+             t("There is a token", "Token var")
+           elsif left <= 0
+             t("The token has run out", "Token'ın süresi doldu")
+           elsif left < 7200
+             t("Good for #{left // 60 + 1} min", "#{left // 60 + 1} dk daha geçerli")
+           else
+             t("Good for #{left // 3600} h", "#{left // 3600} sa daha geçerli")
+           end
+    @token.text = text unless @token.text == text
+  end
+end

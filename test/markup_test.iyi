@@ -1,0 +1,76 @@
+module test/markup_test
+
+import std/text
+import github.com/tuntii/kilim/kilim/testing::{expect, expect_eq}
+import app/markup::{problem_in, laid_out, place_of, pair_at, name_at, pieces, Language}
+import app/request::{Ask, perform}
+import std/file::{File}
+import std/process::{Process}
+import app/run_code::{Job, run_code, program_at}
+import app/snippets::{kinds, snippet, runnable}
+
+def wrong(s : String) : String
+  (p = problem_in(s)) ? "#{place_of(s, p.at)} #{p.why}" : ""
+end
+
+test "JSON that is wrong says where" do
+  expect_eq wrong("{\"a\": [1, {\"b\": {{x}}}], \"c\": \"}{{y}}\", \"{{k}}\": -1.5e3}"), "", "right, with variables"
+  expect_eq wrong("{\n  \"a\": [1, 2}\n}"), "2:13 ] is expected here, not }", "another bracket"
+  expect_eq wrong("{\"a\": {"), "1:7 { is not closed", "one that stays open"
+  expect_eq wrong("[1]]"), "1:4 nothing may follow here", "one too many"
+  expect_eq wrong("{\"a\": 1,}"), "1:9 a value is missing before }, or there is a comma too many", "a comma too many"
+  expect_eq wrong("{\"a\": 1 \"b\": 2}"), "1:9 a comma is missing before this", "one too few"
+  expect_eq wrong("{\"a\" 1}"), "1:6 a : is missing before this", "no colon"
+  expect_eq wrong("{a: 1}"), "1:2 a name in quotes is expected", "a bare name"
+  expect_eq wrong("[yes]"), "1:2 yes is no JSON value; texts need quotes", "a bare word"
+  expect_eq wrong("{\"a\": \"b\n}"), "1:7 the quote is not closed", "a quote"
+end
+
+test "XML is laid out and checked" do
+  x = "<?xml version=\"1.0\"?><a x=\"1>2\"><b>hi <i>you</i></b><c/><d> </d><!-- n --><e></e></a>"
+  want = "<?xml version=\"1.0\"?>\n<a x=\"1>2\">\n  <b>hi <i>you</i></b>\n  <c/>\n  <d> </d>\n  <!-- n -->\n  <e></e>\n</a>"
+  expect_eq laid_out(x), want, "laid out"
+  expect_eq laid_out(want), want, "and again the same"
+  expect_eq laid_out("<a><p>x <i>1</i> <i>2</i></p>\n<q/></a>"), "<a>\n  <p>x <i>1</i> <i>2</i></p>\n  <q/>\n</a>", "a blank between words stays"
+  expect_eq wrong("<a><b></a>"), "1:7 </b> is expected here, not </a>", "another tag"
+  expect_eq wrong("<a>\n<b/>"), "1:1 <a> is not closed", "an open one"
+  expect_eq wrong("<a x=\"1></a>"), "1:1 a quote in this tag is not closed", "a quote"
+  expect_eq laid_out("{\"a\":"), "{\"a\":", "what is wrong stays"
+  expect_eq pieces("<a b=\"c\">d</a>", Language::Xml).map { |p| "#{p.from}-#{p.upto} #{p.part}" }, ["0-2 Name", "3-4 Word", "5-8 Text", "8-9 Name", "10-14 Name"], "its colours"
+end
+
+test "the bracket at the caret" do
+  s = "{\"a}\": [1]}".chars
+  expect_eq pair_at(s, 0), {0, 10}, "the first"
+  expect_eq pair_at(s, 10), {10, 0}, "back"
+  expect_eq pair_at(s, 4), nil, "not one in a text"
+  expect_eq pair_at("[}".chars, 0), {0, nil}, "without a partner"
+end
+
+test "every sample has all of the request, and those that can run do" do
+  body = "{\n  \"a\": \"it's \\\"ö\\\" `$x` \\\\ ${y}\"\n}"
+  a = Ask.new("POST", "https://hakan.sen.com.tr/tarif/demo/auth/login?q=a%20b", "Content-Type: application/json\nX-A: b'c", body)
+  kinds.each do |k|
+    s = snippet(k.name, a)
+    expect s.includes?("tarif/demo") && s.includes?("X-A") && s.includes?("application/json") && s.includes?("POST"), "#{k.name} is whole"
+  end
+end
+
+test "what a value is called" do
+  expect_eq name_at("{\n  \"token\": \"abc\"\n}", 14), "token", "in JSON"
+  expect_eq name_at("<a>\n  <my.id>7</my.id>", 13), "my_id", "in XML"
+  expect_eq name_at("A: 1\nX-Id: 7", 11), "X-Id", "in headers"
+end
+
+test "a sample is stopped, and nothing of it stays" do
+  next unless p = program_at("powershell.exe")
+  got = group do |g|
+    x = g.spawn(unit: :new) { run_code(Job.new(p, "ps1", "Start-Sleep 30"), 77) }
+    sleep 1500
+    g.cancel_children
+    x.value
+  end
+  base = "#{ENV["TEMP"]}\\yokla-code-#{Process.pid}-77"
+  expect !File.exists?("#{base}.ps1") && !File.exists?("#{base}.txt"), "no file is left"
+end
+

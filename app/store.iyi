@@ -1,0 +1,92 @@
+# The folders in their file.
+
+module app/store
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/file_utils
+import std/json::{JSON, serializable}
+import std/text
+import app/lang::{t}
+import app/model::{Folder, Route}
+import app/vault::{sealed, unsealed}
+
+class Kept
+  getter folders : Array(Folder) = [] of Folder
+  derive serializable
+
+  def initialize(@folders : Array(Folder))
+  end
+end
+
+pub class Store
+  getter folders : Array(Folder) = [] of Folder
+  @count : Int32 = 0
+
+  def initialize(@file : String)
+    text = File.read?(@file)
+    return unless text.is_a?(String)
+    if (plain = unsealed(text)) && JSON.parse?(plain)
+      @folders = Kept.from_json(plain).folders
+      number
+    else
+      # Not ours to throw away: the next save would write over it.
+      File.write?("#{@file}.bad", text)
+    end
+  end
+
+  # Each folder and request gets a number to be known by; those that have one keep it.
+  pub def number : Nil
+    @folders.each do |f|
+      f.id = (@count += 1) if f.id == 0 || f.id > @count
+      f.routes.each { |r| r.id = (@count += 1) if r.id == 0 || r.id > @count }
+    end
+  end
+
+  pub def add(f : Folder) : Folder
+    f.id = 0
+    f.routes.each { |r| r.id = 0 }
+    @folders << f
+    number
+    f
+  end
+
+  pub def folder(id : Int32) : Folder?
+    @folders.find { |f| f.id == id }
+  end
+
+  pub def route(id : Int32) : Tuple(Folder, Route)?
+    @folders.each { |f| f.routes.each { |r| return {f, r} if r.id == id } }
+    nil
+  end
+
+  # Where a request goes that belongs to no API.
+  pub def own : Folder
+    @folders.find { |f| f.source.empty? } || add(Folder.new(t("My requests", "İsteklerim")))
+  end
+
+  # The folder goes before the one that is number `to` now; past the end it is the last.
+  pub def move(id : Int32, to : Int32) : Nil
+    return unless from = @folders.index { |f| f.id == id }
+    f = @folders.delete_at(from)
+    to -= 1 if to > from
+    @folders.insert(to.clamp(0, @folders.size), f)
+  end
+
+  pub def remove(id : Int32) : Nil
+    @folders = @folders.reject { |f| f.id == id }
+    @folders.each { |f| f.routes = f.routes.reject { |r| r.id == id } }
+  end
+
+  # False when it could not be written.
+  pub def write : Bool
+    folder = File.dirname(@file)
+    Dir.mkdir_p(folder) unless Dir.exists?(folder)
+    return false unless s = sealed(Kept.new(@folders).to_json)
+    # Whole or not at all: a write cut short leaves the old file.
+    fresh = "#{@file}.new"
+    return false unless File.write?(fresh, s).nil?
+    File.rename(fresh, @file)
+    true
+  end
+end

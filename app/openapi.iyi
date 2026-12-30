@@ -1,0 +1,322 @@
+# An OpenAPI 3 or Swagger 2 description, in JSON or YAML, as a folder of requests.
+
+module app/openapi
+
+import std/json::{JSON, Any}
+import std/text
+import app/origin::{origin}
+import app/model::{Folder, Route, Field}
+import app/pretty::{pretty}
+import app/tokens::{token_name?}
+import app/vars::{with_value, value_of}
+import app/yaml_json::{json_of}
+
+VERBS = ["get", "post", "put", "patch", "delete", "head", "options"]
+# How far a type that has itself in it is followed.
+DEEPEST = 6
+
+pub def description?(text : String) : Bool
+  text.includes?("paths") && (text.includes?("openapi") || text.includes?("swagger"))
+end
+
+# The descriptions a page of the same server names, as Swagger UI's do.
+pub def links_in(page : String, url : String) : Array(String)
+  all = [] of String
+  page.gsub("'", "\"").gsub("`", "\"").gsub(",", "\"").gsub("=", "\"").split('"').each do |s|
+    l = s.downcase
+    next if s.size > 200 || s.includes?(" ") || s.includes?("\n") || !(l.includes?("openapi") || l.includes?("swagger") || l.includes?("api-docs"))
+    next unless [".json", ".yaml", ".yml", "api-docs"].any? { |x| l.ends_with?(x) }
+    at = s.includes?("://") ? s : s.starts_with?("/") ? origin(url) + s : "#{url.rpartition('/')[0]}/#{s.starts_with?("./") ? s.partition("/")[2] : s}"
+    all << at if origin(at) == origin(url)
+  end
+  all.uniq
+end
+
+pub def folder_from(text : String, source : String) : Folder?
+  json = text.lstrip.starts_with?("{") ? text : json_of(text)
+  return nil unless json && (doc = JSON.parse?(json)) && doc.as_h? && (doc["openapi"]? || doc["swagger"]?)
+  Reader.new(doc, source).folder
+end
+
+class Reader
+  def initialize(@doc : Any, @source : String)
+  end
+
+  def folder : Folder?
+    return nil unless (paths = @doc["paths"]?) && (all = paths.as_h?)
+    f = Folder.new(str(dig("info", "title"), "API"))
+    f.source = @source
+    f.vars = "base = #{base}"
+    security(f)
+    groups = {} of String => Array(Route)
+    all.each do |path, item|
+      place = deref(item)
+      next unless ops = place.as_h?
+      VERBS.each do |verb|
+        next unless op = ops[verb]?
+        r = route(verb.upcase, path, op, place)
+        (groups[r.tag] ||= [] of Route) << r
+      end
+    end
+    groups.each { |_, list| list.each { |r| f.routes << r } }
+    f
+  end
+
+  def dig(a : String, b : String) : Any?
+    (x = @doc[a]?) && x.as_h? ? x[b]? : nil
+  end
+
+  def str(v : Any?, other : String = "") : String
+    v ? v.as_s? || other : other
+  end
+
+  def list(v : Any?) : Array(Any)
+    v ? v.as_a? || [] of Any : [] of Any
+  end
+
+  def get(v : Any, name : String) : Any?
+    v.as_h? ? v[name]? : nil
+  end
+
+  # Follows {"$ref": "#/a/b"}; a reference to another file stays as it is.
+  def deref(v : Any, depth : Int32 = 0) : Any
+    ref = str(get(v, "$ref"))
+    return v if ref.empty? || !ref.starts_with?("#/") || depth > 10
+    at = @doc
+    ref.partition("#/")[2].split('/').each do |step|
+      return v unless x = get(at, step.gsub("~1", "/").gsub("~0", "~"))
+      at = x
+    end
+    deref(at, depth + 1)
+  end
+
+  def base : String
+    if host = @doc["host"]?
+      schemes = list(@doc["schemes"]?).map { |x| str(x) }
+      scheme = schemes.includes?("https") || schemes.empty? ? "https" : schemes[0]
+      return "#{scheme}://#{str(host)}#{str(@doc["basePath"]?)}".rstrip('/')
+    end
+    server = list(@doc["servers"]?)[0]?
+    url = server ? str(get(server, "url"), "/") : str(@doc["basePath"]?, "/")
+    if server && (vars = get(server, "variables")) && (h = vars.as_h?)
+      h.each { |k, v| url = url.gsub("{#{k}}", str(get(v, "default"))) }
+    end
+    return url.rstrip('/') if url.includes?("://")
+    from = @source.includes?("://") ? origin(@source) : "http://localhost"
+    "#{from}/#{url.lchop('/')}".rstrip('/')
+  end
+
+  # A line for each way to say who one is; those that stay empty are not sent.
+  def security(f : Folder) : Nil
+    all = dig("components", "securitySchemes") || @doc["securityDefinitions"]?
+    return unless all && (h = all.as_h?)
+    lines = [] of String
+    names = [] of String
+    h.each do |name, raw|
+      s = deref(raw)
+      kind = str(get(s, "type")).downcase
+      if kind == "apikey"
+        var = name.downcase.gsub("-", "_").gsub(" ", "_")
+        var = "token" if token_name?(name) || str(get(s, "name")).downcase == "authorization"
+        at = str(get(s, "name"), name)
+        where = str(get(s, "in"))
+        lines << (where == "query" ? "?#{at}={{#{var}}}" : where == "cookie" ? "Cookie: #{at}={{#{var}}}" : at.downcase == "authorization" ? "Authorization: Bearer {{token}}" : "#{at}: {{#{var}}}")
+        names << var
+      elsif kind == "basic" || (kind == "http" && str(get(s, "scheme")).downcase == "basic")
+        lines << "Authorization: Basic {{basic}}"
+        names << "user" << "password"
+      else
+        lines << "Authorization: Bearer {{token}}"
+        names << "token"
+      end
+    end
+    f.auth = lines.uniq.join("\n")
+    names.uniq.each { |n| f.vars = with_value(f.vars, n, "") }
+  end
+
+  def route(method : String, path : String, op : Any, item : Any) : Route
+    fields = [] of Field
+    (list(get(item, "parameters")) + list(get(op, "parameters"))).each do |raw|
+      p = deref(raw)
+      place = str(get(p, "in"))
+      next if place == "body" || place.empty?
+      place = "form" if place == "formData"
+      name = str(get(p, "name"))
+      # The folder's own lines see to these.
+      next if place == "header" && ["authorization", "accept", "content-type"].includes?(name.downcase)
+      schema = (s = get(p, "schema")) ? deref(s) : p
+      fields = fields.reject { |f| f.name == name && f.place == place }
+      fields << field(name, place, schema, yes?(get(p, "required")) || place == "path", str(get(p, "description")), get(p, "example"))
+    end
+    body = ""
+    heads = ""
+    kind, schema, example = body_of(op)
+    if schema
+      schema = deref(schema)
+      if kind.includes?("json") || kind.empty?
+        sample = example || value(schema, 0)
+        body = pretty(JSON.to_json(sample))
+        heads = "Content-Type: #{kind}" unless kind.empty? || kind == "application/json"
+        fields += parts(schema, "body", sample)
+      elsif kind.includes?("form-urlencoded")
+        fields += parts(schema, "form", nil)
+      else
+        heads = "Content-Type: #{kind}"
+      end
+    end
+    heads = "Content-Type: application/x-www-form-urlencoded" if fields.any? { |f| f.place == "form" }
+    open = (sec = get(op, "security")) ? (a = sec.as_a?) ? a.empty? : false : false
+    name = str(get(op, "summary"))
+    name = str(get(op, "operationId")) if name.strip.empty?
+    tag = str(list(get(op, "tags"))[0]?)
+    Route.new(name.strip, tag, method, "{{base}}#{path}", heads, body, "", fields, open)
+  end
+
+  def yes?(v : Any?) : Bool
+    v ? v.as_bool? == true : false
+  end
+
+  # Its media type, schema and example.
+  def body_of(op : Any) : Tuple(String, Any?, Any?)
+    if raw = get(op, "requestBody")
+      content = get(deref(raw), "content")
+      return {"", nil, nil} unless content && (h = content.as_h?)
+      kind = h.keys.find { |k| k.includes?("json") } || h.keys.find { |k| k.includes?("form-urlencoded") } || h.keys[0]?
+      return {"", nil, nil} unless kind
+      one = h[kind]
+      example = get(one, "example")
+      if example.nil? && (many = get(one, "examples")) && (e = many.as_h?) && (k = e.keys[0]?)
+        example = get(deref(e[k]), "value")
+      end
+      return {kind, get(one, "schema"), example}
+    end
+    list(get(op, "parameters")).each do |raw|
+      p = deref(raw)
+      return {"", get(p, "schema"), nil} if str(get(p, "in")) == "body"
+    end
+    {"", nil, nil}
+  end
+
+  def type_of(schema : Any) : String
+    t = get(schema, "type")
+    return "object" if t.nil? && get(schema, "properties")
+    return "string" if t.nil?
+    # 3.1 has ["string", "null"].
+    kinds = t.as_a? ? list(t).map { |x| str(x) }.reject { |x| x == "null" } : [str(t)]
+    kinds[0]? || "string"
+  end
+
+  def text(v : Any?) : String
+    return "" unless v
+    if a = v.as_a?
+      return a.map { |x| text(x) }.join(", ")
+    end
+    v.as_s? || (v.raw.nil? ? "" : JSON.to_json(v))
+  end
+
+  def field(name : String, place : String, schema : Any, required : Bool, note : String, example : Any?) : Field
+    kind = type_of(schema)
+    from = kind == "array" && (i = get(schema, "items")) ? deref(i) : schema
+    options = list(get(from, "enum")).map { |x| text(x) }
+    given = example || get(schema, "example") || get(schema, "default")
+    v = text(given)
+    v = options[0] if v.empty? && required && kind != "array" && !options.empty?
+    v = "{{token}}" if token_name?(name) && place != "body" && place != "form"
+    v = "{{refresh_token}}" if name.downcase.gsub("_", "") == "refreshtoken"
+    # What may be left out starts empty and is only told of.
+    if place != "body" && !required && !v.empty? && !v.starts_with?("{{")
+      note = "#{note.empty? ? "" : "#{note} "}(#{v})"
+      v = ""
+    end
+    Field.new(name, place, kind, required, one_line(note), kind == "array" ? [] of String : options, v)
+  end
+
+  def one_line(s : String) : String
+    s.split.join(" ")
+  end
+
+  # A field for each part of an object.
+  def parts(schema : Any, place : String, sample : Any?) : Array(Field)
+    needed = [] of String
+    props = {} of String => Any
+    collect(schema, props, needed, 0)
+    props.map do |name, raw|
+      s = deref(raw)
+      f = field(name, place, s, needed.includes?(name), str(get(s, "description")), nil)
+      # The body has them all already.
+      if place == "body" && sample && (v = get(sample, name))
+        kind = f.kind
+        f.value = kind == "array" || kind == "object" ? JSON.to_json(v) : text(v)
+      end
+      f
+    end
+  end
+
+  def collect(raw : Any, props : Hash(String, Any), needed : Array(String), depth : Int32) : Nil
+    return if depth > DEEPEST
+    schema = deref(raw)
+    list(get(schema, "allOf")).each { |s| collect(s, props, needed, depth + 1) }
+    one = list(get(schema, "oneOf"))[0]? || list(get(schema, "anyOf"))[0]?
+    collect(one, props, needed, depth + 1) if one
+    list(get(schema, "required")).each { |x| needed << str(x) }
+    if (p = get(schema, "properties")) && (h = p.as_h?)
+      # The server fills these in itself.
+      h.each { |k, v| props[k] = v unless yes?(get(deref(v), "readOnly")) }
+    end
+  end
+
+  # An example of what a schema describes.
+  def value(raw : Any, depth : Int32) : Any
+    schema = deref(raw)
+    if v = get(schema, "example") || get(schema, "default") || list(get(schema, "examples"))[0]? || list(get(schema, "enum"))[0]?
+      return v
+    end
+    return Any.new(nil) if depth > DEEPEST
+    props = {} of String => Any
+    collect(schema, props, [] of String, 0)
+    unless props.empty?
+      h = {} of String => Any
+      props.each { |k, v| h[k] = k.downcase.gsub("_", "") == "refreshtoken" ? Any.new("{{refresh_token}}") : value(v, depth + 1) }
+      return Any.new(h)
+    end
+    case type_of(schema)
+    when "integer" then Any.new(0_i64)
+    when "number"  then Any.new(0_i64)
+    when "boolean" then Any.new(false)
+    when "object"  then Any.new({} of String => Any)
+    when "array"   then Any.new((i = get(schema, "items")) && depth < DEEPEST ? [value(i, depth + 1)] : [] of Any)
+    else
+      Any.new(case str(get(schema, "format"))
+      when "date"      then "2026-01-01"
+      when "date-time" then "2026-01-01T00:00:00Z"
+      when "email"     then "user@example.com"
+      when "uuid"      then "00000000-0000-0000-0000-000000000000"
+      else                  ""
+      end)
+    end
+  end
+end
+
+# The new description's requests, with what the user filled in before; commands and the
+# variables that have a value stay. Requests the API no longer has are gone.
+pub def merge(old : Folder, fresh : Folder) : Nil
+  fresh.vars.split('\n').each do |l|
+    name, _, v = l.partition('=')
+    old.vars = with_value(old.vars, name.strip, v.strip) if value_of(old.vars, name.strip).nil?
+  end
+  old.auth = fresh.auth if old.auth.strip.empty?
+  fresh.routes.each do |r|
+    next unless was = old.routes.find { |x| x.method == r.method && x.url == r.url }
+    r.id = was.id
+    r.rules = was.rules
+    r.watched = was.watched
+    r.body = was.body unless was.body.empty?
+    r.headers = was.headers unless was.headers.empty?
+    r.fields.each do |f|
+      if o = was.fields.find { |x| x.name == f.name && x.place == f.place }
+        f.value = o.value unless o.value.empty?
+      end
+    end
+  end
+  old.routes = fresh.routes
+end

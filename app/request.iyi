@@ -1,0 +1,147 @@
+# One HTTP request as it stands on the screen, and its answer as text to show.
+
+module app/request
+
+import std/http::{HTTPClient, HTTPError, Response}
+import std/json::{JSON}
+import std/socket::{SocketError}
+import std/text
+import std/time::{Time}
+import app/lang::{t}
+import app/markup::{language_of, laid_out}
+import app/origin::{full_url, origin}
+import app/winhttp::{ask_windows}
+
+# Of an answer larger than this only the size of the problem is told.
+pub MAX_BODY = 5_000_000_i64
+# The longest pause in an answer, not the whole of it.
+TIMEOUT_MS = 30_000
+
+pub struct Ask
+  getter method : String
+  getter url : String
+  # One "Name: value" on each line.
+  getter headers : String
+  getter body : String
+  # What the answer has to be like: see app/rules.
+  getter rules : String
+
+  def initialize(@method : String, @url : String, @headers : String, @body : String, @rules : String = "")
+  end
+end
+
+pub struct Answer
+  # 0 when there was none; `text` then says why.
+  getter status : Int32
+  getter reason : String
+  getter headers : String
+  getter text : String
+  getter bytes : Int32
+  getter ms : Int64
+
+  def initialize(@status : Int32, @reason : String, @headers : String, @text : String, @bytes : Int32 = 0, @ms : Int64 = 0_i64)
+  end
+end
+
+def failed(why : String) : Answer
+  Answer.new(0, "", "", why)
+end
+
+# The headers, or the first line that is none.
+pub def parse_headers(text : String) : Hash(String, String) | String
+  all = {} of String => String
+  text.split('\n').each do |line|
+    next if line.strip.empty?
+    name, colon, value = line.partition(':')
+    return line.strip if colon.empty? || name.strip.empty?
+    all[name.strip] = value.strip
+  end
+  all
+end
+
+# For a task of its own, as it waits for the network.
+pub def perform(ask : Ask, most : Int64 = MAX_BODY) : Answer
+  url = full_url(ask.url)
+  return failed(t("The address is empty.", "Adres boş.")) if url.empty?
+  headers = parse_headers(ask.headers)
+  return failed(t("A header has to be \"Name: value\": #{headers}", "Başlık \"Ad: değer\" biçiminde olmalı: #{headers}")) if headers.is_a?(String)
+  # std/http refuses a header or an address it cannot send by a panic; read from its own
+  # task that is a value.
+  tried = group do |g|
+    task = g.spawn(unit: :same) { exchange(ask.method, url, headers, ask.body, most) }
+    task.value
+  end
+  tried.is_a?(Panicked) ? failed(tried.text) : tried
+end
+
+def exchange(method : String, url : String, headers : Hash(String, String), body : String, most : Int64) : Answer
+  got = by_std(method, url, headers, body, most)
+  return got if got.is_a?(Answer)
+  # std/http speaks TLS 1.3 only. What changes something is sent again only once it is clear
+  # that this server does not, and so never got it.
+  if ["GET", "HEAD", "OPTIONS"].includes?(method) || by_std("HEAD", origin(url), {} of String => String, "", most).is_a?(OldTls)
+    by_windows(method, url, headers, body, most, 0)
+  else
+    failed(got.message)
+  end
+end
+
+struct OldTls
+  getter message : String
+
+  def initialize(@message : String)
+  end
+end
+
+def by_windows(method : String, url : String, headers : Hash(String, String), body : String, most : Int64, hops : Int32) : Answer
+  from = Time.monotonic_nanoseconds
+  got = ask_windows(method, url, headers, body, TIMEOUT_MS, most)
+  if got.is_a?(Int32)
+    return failed(case got
+    when 12002 then t("The server did not answer within #{TIMEOUT_MS // 1000} seconds.", "Sunucu #{TIMEOUT_MS // 1000} saniye içinde yanıt vermedi.")
+    when 12007 then t("There is no server of that name.", "Bu adda bir sunucu yok.")
+    when 12029 then t("The server could not be reached.", "Sunucuya ulaşılamadı.")
+    when 12175 then t("No secure connection: Windows does not trust the server's certificate, or the server's TLS is older than 1.2.", "Güvenli bağlantı kurulamadı: Windows sunucunun sertifikasına güvenmiyor ya da sunucunun TLS sürümü 1.2'den eski.")
+    when 12184 then t("The body is larger than #{most // 1_000_000} MB.", "Gövde #{most // 1_000_000} MB'tan büyük.")
+    else            t("Windows could not send it (error #{got}).", "Windows gönderemedi (hata #{got}).")
+    end)
+  end
+  if [301, 302, 303, 307, 308].includes?(got.status) && ["GET", "HEAD"].includes?(method) && hops < 10
+    line = got.headers.split('\n').find { |l| l.downcase.starts_with?("location:") }
+    to = line ? line.partition(':')[2].strip : ""
+    to = "#{origin(url)}#{to}" if to.starts_with?("/") && !to.starts_with?("//")
+    if to.starts_with?("https://")
+      kept = origin(to) == origin(url) ? headers : headers.reject { |k, _| ["authorization", "cookie"].includes?(k.downcase) }
+      return by_windows(method, to, kept, body, most, hops + 1)
+    end
+  end
+  Answer.new(got.status, got.reason, got.headers, shown(got.body), got.body.bytesize, ((Time.monotonic_nanoseconds - from) // 1_000_000).to_i64)
+end
+
+def by_std(method : String, url : String, headers : Hash(String, String), body : String, most : Int64) : Answer | OldTls
+  from = Time.monotonic_nanoseconds
+  client = HTTPClient.new(idle: 0, timeout_ms: TIMEOUT_MS)
+  got = client.open(method, url, headers, body) do |r|
+    text = r.body_io.read_all(most)
+    head = r.headers.map { |name, value| "#{name}: #{value}" }.join("\n")
+    if text.is_a?(String)
+      Answer.new(r.status, r.reason, head, shown(text), text.bytesize, ((Time.monotonic_nanoseconds - from) // 1_000_000).to_i64)
+    else
+      Answer.new(r.status, r.reason, head, t("The body could not be read: #{text.message}", "Gövde okunamadı: #{text.message}"))
+    end
+  end
+  client.close
+  case got
+  in Answer      then got
+  in Cancelled   then failed(t("Cancelled.", "İptal edildi."))
+  in SocketError then failed(got.timed_out? ? t("The server did not answer within #{TIMEOUT_MS // 1000} seconds.", "Sunucu #{TIMEOUT_MS // 1000} saniye içinde yanıt vermedi.") : got.message)
+  in HTTPError   then got.message.includes?("tls: ") ? OldTls.new(got.message) : failed(got.message)
+  end
+end
+
+# JSON and XML laid out, other text as it came.
+pub def shown(body : String) : String
+  return t("(not text, #{body.bytesize} bytes)", "(metin değil, #{body.bytesize} bayt)") if body.includes?("\u0000")
+  # Read as a whole first: what is no JSON to a program is left as it came.
+  language_of(body).json? && !JSON.parse?(body) ? body : laid_out(body)
+end

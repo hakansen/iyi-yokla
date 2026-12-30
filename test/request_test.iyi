@@ -1,0 +1,79 @@
+module test/request_test
+
+import std/http::{Server, Request, Response}
+import std/socket::{IyiSocket}
+import github.com/tuntii/kilim/kilim/testing::{expect, expect_eq}
+import app/origin::{full_url}
+import app/pretty::{pretty}
+import app/request::{Ask, Answer, perform, parse_headers, shown}
+
+PORT = 47_391
+
+def reply(r : Request) : Response
+  case r.path
+  when "/json" then Response.new(200, "{\"ok\":true}", {"Content-Type" => "application/json", "X-Test" => "1"})
+  when "/echo" then Response.new(201, "#{r.method} #{r.header("X-Name")} #{r.body}")
+  when "/large" then Response.new(200, "x" * 5_000_001)
+  else              Response.new(404, "yok")
+  end
+end
+
+# The answers to the asks, from a server of the test's own.
+def answers(asks : Array(Ask)) : Array(Answer)
+  listener = IyiSocket.listen("127.0.0.1", PORT)
+  got = [] of Answer
+  group do |g|
+    g.spawn { Server.serve(listener) { |r| reply(r) }; nil }
+    asks.each { |a| got << perform(a) }
+    g.cancel_children
+  end
+  listener.close
+  got
+end
+
+test "sends the method, headers and body, and shows the answer" do
+  at = "127.0.0.1:#{PORT}"
+  got = answers([
+    Ask.new("GET", "#{at}/json", "", ""),
+    Ask.new("POST", "http://#{at}/echo", "X-Name: Ayşe: 1\n\n", "gövde"),
+    Ask.new("GET", "#{at}/none", "", ""),
+    Ask.new("GET", "#{at}/large", "", ""),
+  ])
+  expect_eq got[0].status, 200, "found"
+  expect_eq got[0].text, "{\n  \"ok\": true\n}", "laid out"
+  expect_eq got[0].bytes, 11, "its size as it came"
+  expect got[0].headers.downcase.includes?("x-test: 1"), "its headers"
+  expect_eq got[1].status, 201, "the POST"
+  expect_eq got[1].text, "POST Ayşe: 1 gövde", "all of it arrived"
+  expect_eq got[2].status, 404, "an error of the server's is an answer too"
+  expect got[3].status == 200 && got[3].text.starts_with?("The body could not"), "too large to show"
+end
+
+test "says what is wrong and goes on" do
+  expect_eq perform(Ask.new("GET", "  ", "", "")).text, "The address is empty.", "no address"
+  bad = perform(Ask.new("GET", "localhost", "no colon", ""))
+  expect bad.status == 0 && bad.text.includes?("no colon"), "names the line"
+  [
+    Ask.new("GET", "127.0.0.1:1/", "", ""),
+    Ask.new("GET", "http://a b/", "", ""),
+    Ask.new("GET", "ftp://x/", "", ""),
+    Ask.new("GET", "127.0.0.1:1/", "bad name: 1", ""),
+  ].each do |a|
+    r = perform(a)
+    expect r.status == 0 && !r.text.empty?, a.url
+  end
+end
+
+test "an address without a scheme" do
+  expect_eq full_url(" localhost:3000/a "), "http://localhost:3000/a", "this computer"
+  expect_eq full_url("api.github.com/x?u=1:2"), "https://api.github.com/x?u=1:2", "any other"
+  expect_eq full_url("http://iyi.dev"), "http://iyi.dev", "as typed"
+end
+
+test "JSON is laid out without a change to its values" do
+  expect_eq pretty("{\"a\" : [1.10,12345678901234567890],\"b\":{},\"c\":[ ],\"d\":\"x, \\\"{:\"}"),
+    "{\n  \"a\": [\n    1.10,\n    12345678901234567890\n  ],\n  \"b\": {},\n  \"c\": [],\n  \"d\": \"x, \\\"{:\"\n}", "each part on its line"
+  expect_eq pretty("[]"), "[]", "empty"
+  expect_eq shown("{a:1}"), "{a:1}", "no JSON"
+  expect shown("PNG\u0000x").starts_with?("(not text"), "not text"
+end

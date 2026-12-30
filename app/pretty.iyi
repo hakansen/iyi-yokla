@@ -1,0 +1,63 @@
+# JSON laid out.
+
+module app/pretty
+
+import std/text
+
+# Only the spaces between the parts change. Written out again from its values, a number
+# such as 1.10 or one of twenty digits would no longer be what the server sent.
+pub def pretty(json : String) : String
+  depth = 0
+  inside = false
+  escaped = false
+  opened = false
+  # Within a {{variable}}, which stays in one piece; no JSON has two { side by side.
+  named = false
+  before = ' '
+  s = json.chars
+  String.build do |b|
+    s.each_with_index do |c, i|
+      if named
+        b << c
+        named = false if c == '}' && before == '}'
+        before = named ? c : ' '
+        next
+      end
+      if inside
+        b << c
+        if escaped
+          escaped = false
+        elsif c == '\\'
+          escaped = true
+        elsif c == '"'
+          inside = false
+        end
+        next
+      end
+      next if c == ' ' || c == '\n' || c == '\r' || c == '\t'
+      if c == '{' && s[i + 1]? == '{'
+        b << "\n" << "  " * depth if opened
+        opened = false
+        named = true
+        b << c
+        next
+      end
+      closes = c == '}' || c == ']'
+      depth -= 1 if closes
+      # An empty {} or [] stays on its line.
+      b << "\n" << "  " * depth if opened != closes
+      opened = false
+      case c
+      when '{', '['
+        b << c
+        depth += 1
+        opened = true
+      when ',' then b << ",\n" << "  " * depth
+      when ':' then b << ": "
+      else
+        inside = c == '"'
+        b << c
+      end
+    end
+  end
+end

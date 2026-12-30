@@ -1,0 +1,133 @@
+# A request as code in the usual languages.
+
+module app/snippets
+
+import std/json::{JSON}
+import std/text
+import app/curl::{curl}
+import app/lang::{t}
+import app/origin::{full_url}
+import app/request::{Ask}
+
+pub struct Kind
+  getter name : String
+  # The program that runs it and the ending of its file; empty where none here can.
+  getter program : String
+  getter ending : String
+  # Why it cannot be run here.
+  getter note : String
+
+  def initialize(@name : String, @program : String = "", @ending : String = "", @note : String = "")
+  end
+end
+
+pub def kinds : Array(Kind)
+  browser = t("Runs in a web page, where the server also has to allow the page (CORS).", "Web sayfasında çalışır, sunucunun da o sayfaya izin vermesi gerekir (CORS).")
+  [
+    Kind.new("cURL", "curl.exe", "conf"),
+    Kind.new("JavaScript fetch", "node.exe", "mjs"),
+    Kind.new("JavaScript axios", note: t("Run it in a project that has the axios package.", "axios paketi kurulu bir projede çalıştır.")),
+    Kind.new("XMLHttpRequest", note: browser),
+    Kind.new("jQuery", note: browser),
+    Kind.new("Python requests", "python.exe", "py"),
+    Kind.new("PowerShell", "powershell.exe", "ps1"),
+    Kind.new("PHP cURL", "php.exe", "php"),
+    Kind.new("C# HttpClient", note: t("Run it in a .NET project.", "Bir .NET projesinde çalıştır.")),
+    Kind.new("Go", "go.exe", "go"),
+    Kind.new("wget", note: t("For Git Bash, Linux and macOS.", "Git Bash, Linux ve macOS için.")),
+  ]
+end
+
+pub def snippet(name : String, a : Ask) : String
+  url = full_url(a.url)
+  heads = headers_of(a)
+  body = a.body
+  case name
+  when "cURL" then curl(a)
+  when "JavaScript fetch"
+    "const response = await fetch(#{quoted(url)}, {\n  method: #{quoted(a.method)},\n#{js_headers(heads, "  ")}#{body.empty? ? "" : "  body: #{ticked(body)},\n"}});\n\nconsole.log(response.status);\nconsole.log(await response.text());\n"
+  when "JavaScript axios"
+    "import axios from \"axios\";\n\nconst response = await axios({\n  method: #{quoted(a.method)},\n  url: #{quoted(url)},\n#{js_headers(heads, "  ")}#{body.empty? ? "" : "  data: #{ticked(body)},\n"}});\n\nconsole.log(response.status);\nconsole.log(response.data);\n"
+  when "XMLHttpRequest"
+    "const xhr = new XMLHttpRequest();\nxhr.open(#{quoted(a.method)}, #{quoted(url)});\n#{heads.map { |h| "xhr.setRequestHeader(#{quoted(h[0])}, #{quoted(h[1])});\n" }.join}xhr.onload = function () {\n  console.log(xhr.status, xhr.responseText);\n};\nxhr.send(#{body.empty? ? "" : ticked(body)});\n"
+  when "jQuery"
+    "$.ajax({\n  method: #{quoted(a.method)},\n  url: #{quoted(url)},\n#{js_headers(heads, "  ")}#{body.empty? ? "" : "  data: #{ticked(body)},\n  processData: false,\n"}}).always(function (data, status) {\n  console.log(status, data);\n});\n"
+  when "Python requests"
+    "import requests\n\nresponse = requests.request(\n    #{quoted(a.method)},\n    #{quoted(url)},\n#{heads.empty? ? "" : "    headers={\n#{heads.map { |h| "        #{quoted(h[0])}: #{quoted(h[1])},\n" }.join}    },\n"}#{body.empty? ? "" : "    data=\"\"\"#{body.gsub("\\", "\\\\").gsub("\"", "\\\"").gsub("\\\"", body.includes?("\"\"\"") || body.ends_with?("\"") ? "\\\"" : "\"")}\"\"\".encode(\"utf-8\"),\n"})\n\nprint(response.status_code)\nprint(response.text)\n"
+  when "PowerShell"
+    # Windows PowerShell takes the type of the body apart from the other headers.
+    type = heads.find { |h| h[0].downcase == "content-type" }
+    rest = heads.reject { |h| h[0].downcase == "content-type" }
+    "$response = Invoke-WebRequest -UseBasicParsing -Method #{a.method} `\n  -Uri #{single(url)}#{rest.empty? ? "" : " `\n  -Headers @{\n#{rest.map { |h| "    #{single(h[0])} = #{single(h[1])}\n" }.join}  }"}#{type ? " `\n  -ContentType #{single(type[1])}" : ""}#{body.empty? ? "" : " `\n  -Body ([Text.Encoding]::UTF8.GetBytes(#{single(body)}))"}\n\n$response.StatusCode\n[Text.Encoding]::UTF8.GetString($response.RawContentStream.ToArray())\n"
+  when "PHP cURL"
+    "<?php\n$ch = curl_init(#{php(url)});\ncurl_setopt($ch, CURLOPT_CUSTOMREQUEST, #{php(a.method)});\ncurl_setopt($ch, CURLOPT_RETURNTRANSFER, true);\n#{a.method == "HEAD" ? "curl_setopt($ch, CURLOPT_NOBODY, true);\n" : ""}#{heads.empty? ? "" : "curl_setopt($ch, CURLOPT_HTTPHEADER, [\n#{heads.map { |h| "    #{php("#{h[0]}: #{h[1]}")},\n" }.join}]);\n"}#{body.empty? ? "" : "curl_setopt($ch, CURLOPT_POSTFIELDS, #{php(body)});\n"}\n$response = curl_exec($ch);\necho curl_error($ch) ?: curl_getinfo($ch, CURLINFO_HTTP_CODE), \"\\n\", $response, \"\\n\";\n"
+  when "C# HttpClient"
+    type = heads.find { |h| h[0].downcase == "content-type" }
+    rest = heads.reject { |h| h[0].downcase == "content-type" }
+    "using var client = new HttpClient();\nusing var request = new HttpRequestMessage(new HttpMethod(#{quoted(a.method)}), #{quoted(url)});\n#{rest.map { |h| "request.Headers.TryAddWithoutValidation(#{quoted(h[0])}, #{quoted(h[1])});\n" }.join}#{body.empty? ? "" : "request.Content = new StringContent(@\"#{body.gsub("\"", "\"\"")}\");\n#{type ? "request.Content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse(#{quoted(type[1])});\n" : ""}"}\nusing var response = await client.SendAsync(request);\nConsole.WriteLine((int)response.StatusCode);\nConsole.WriteLine(await response.Content.ReadAsStringAsync());\n"
+  when "Go"
+    "package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n#{body.empty? ? "" : "\t\"strings\"\n"})\n\nfunc main() {\n\trequest, err := http.NewRequest(#{quoted(a.method)}, #{quoted(url)}, #{body.empty? ? "nil" : "strings.NewReader(#{body.includes?("`") ? quoted(body) : "`#{body}`"})"})\n\tif err != nil {\n\t\tpanic(err)\n\t}\n#{heads.map { |h| "\trequest.Header.Set(#{quoted(h[0])}, #{quoted(h[1])})\n" }.join}\n\tresponse, err := http.DefaultClient.Do(request)\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\tdefer response.Body.Close()\n\ttext, _ := io.ReadAll(response.Body)\n\tfmt.Println(response.StatusCode)\n\tfmt.Println(string(text))\n}\n"
+  else
+    parts = ["wget -qO- --method=#{a.method}"]
+    heads.each { |h| parts << "--header=#{shell("#{h[0]}: #{h[1]}")}" }
+    parts << "--body-data=#{shell(body)}" unless body.empty?
+    (parts << shell(url)).join(" \\\n  ")
+  end
+end
+
+# The file its program is given. curl gets its options in one too: on its command line any
+# program could read the token.
+pub def runnable(name : String, a : Ask) : String
+  case name
+  when "cURL"
+    lines = ["silent", "show-error", "globoff", "url = #{conf(full_url(a.url))}"]
+    a.method == "HEAD" ? (lines << "head") : (lines << "request = #{conf(a.method)}")
+    headers_of(a).each { |h| lines << "header = #{conf("#{h[0]}: #{h[1]}")}" }
+    lines << "data-raw = #{conf(a.body)}" unless a.body.empty?
+    lines << "write-out = \"\\n%{http_code}\\n\""
+    lines.join("\n")
+  when "PowerShell"
+    # Windows PowerShell reads a file as UTF-8 only with this mark, and shows a bar otherwise.
+    "\u{feff}[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$ProgressPreference = 'SilentlyContinue'\n#{snippet(name, a)}"
+  else snippet(name, a)
+  end
+end
+
+def headers_of(a : Ask) : Array(Tuple(String, String))
+  all = [] of Tuple(String, String)
+  a.headers.split('\n').each do |l|
+    name, colon, value = l.partition(':')
+    all << {name.strip, value.strip} unless colon.empty? || name.strip.empty?
+  end
+  all
+end
+
+# A text of JSON is one of JavaScript, Python, C# and Go as well.
+def quoted(s : String) : String
+  JSON.to_json(s)
+end
+
+def ticked(s : String) : String
+  "`#{s.gsub("\\", "\\\\").gsub("`", "\\`").gsub("${", "\\${")}`"
+end
+
+def single(s : String) : String
+  "'#{s.gsub("'", "''")}'"
+end
+
+def php(s : String) : String
+  "'#{s.gsub("\\", "\\\\").gsub("'", "\\'")}'"
+end
+
+def shell(s : String) : String
+  "'#{s.gsub("'", "'\\''")}'"
+end
+
+def conf(s : String) : String
+  "\"#{s.gsub("\\", "\\\\").gsub("\"", "\\\"").gsub("\r", "\\r").gsub("\n", "\\n")}\""
+end
+
+def js_headers(heads : Array(Tuple(String, String)), pad : String) : String
+  return "" if heads.empty?
+  "#{pad}headers: {\n#{heads.map { |h| "#{pad}  #{quoted(h[0])}: #{quoted(h[1])},\n" }.join}#{pad}},\n"
+end

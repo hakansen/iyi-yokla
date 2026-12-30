@@ -1,0 +1,56 @@
+# A button with GitHub's mark, from https://github.com/primer/octicons (MIT).
+
+module app/github_button
+
+import std/float
+import github.com/tuntii/kilim/kilim/button
+import github.com/tuntii/kilim/kilim/canvas::{Canvas}
+import github.com/tuntii/kilim/kilim/geom::{Size}
+import github.com/tuntii/kilim/kilim/path::{Path}
+
+SIDE = 14_f32
+# Six numbers for each curve, from the middle of the top on.
+CURVES = [
+  3.133, 0, 0, 3.133, 0, 7, 0, 10.098, 2.004, 12.714, 4.786, 13.641,
+  5.136, 13.703, 5.268, 13.492, 5.268, 13.309, 5.268, 13.143, 5.259, 12.591, 5.259, 12.005,
+  3.5, 12.329, 3.045, 11.576, 2.905, 11.182, 2.826, 10.981, 2.485, 10.36, 2.188, 10.194,
+  1.942, 10.062, 1.592, 9.739, 2.179, 9.73, 2.73, 9.721, 3.124, 10.237, 3.255, 10.447,
+  3.885, 11.506, 4.891, 11.209, 5.294, 11.025, 5.355, 10.57, 5.539, 10.264, 5.74, 10.089,
+  4.183, 9.914, 2.555, 9.31, 2.555, 6.632, 2.555, 5.871, 2.826, 5.241, 3.272, 4.751,
+  3.203, 4.576, 2.958, 3.859, 3.343, 2.896, 3.343, 2.896, 3.929, 2.712, 5.268, 3.614,
+  5.828, 3.456, 6.423, 3.377, 7.018, 3.377, 7.612, 3.377, 8.207, 3.456, 8.768, 3.614,
+  10.106, 2.704, 10.692, 2.896, 10.692, 2.896, 11.077, 3.859, 10.832, 4.576, 10.762, 4.751,
+  11.209, 5.241, 11.48, 5.862, 11.48, 6.633, 11.48, 9.319, 9.844, 9.914, 8.286, 10.089,
+  8.54, 10.308, 8.759, 10.728, 8.759, 11.384, 8.759, 12.32, 8.75, 13.073, 8.75, 13.309,
+  8.75, 13.493, 8.881, 13.711, 9.231, 13.641, 10.619, 13.169, 11.828, 12.277, 12.684, 11.086,
+  13.54, 9.896, 14, 8.466, 14, 7, 14, 3.133, 10.867, 0, 7, 0,
+]
+
+pub class GithubButton < Kilim::Button::Button
+  @mark : Path = Path.new
+
+  def initialize(name : String, on_click : -> Nil)
+    super("", on_click)
+    self.spoken_name = name
+    add_class("ghost")
+    add_class("link")
+    @mark.move_to(SIDE / 2, 0_f32)
+    i = 0
+    while i < CURVES.size
+      n = CURVES[i, 6].map { |v| v.to_f32 }
+      @mark.cubic_to(n[0], n[1], n[2], n[3], n[4], n[5])
+      i += 6
+    end
+    @mark.close
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(SIDE + 10, style.height)
+  end
+
+  pub def draw(c : Canvas) : Nil
+    super
+    c.fill_path(@mark, style.color, bounds.x + (bounds.w - SIDE) / 2, bounds.y + (bounds.h - SIDE) / 2)
+  end
+
+end

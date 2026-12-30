@@ -1,0 +1,104 @@
+# What a folder's requests share, one tab each: variables, who one is, the short commands.
+
+module app/folder_page
+
+import std/text
+import github.com/tuntii/kilim
+import github.com/tuntii/kilim/kilim/button::{Button}
+import github.com/tuntii/kilim/kilim/checkbox::{Checkbox}
+import github.com/tuntii/kilim/kilim/face::{Face}
+import github.com/tuntii/kilim/kilim/label::{Label}
+import github.com/tuntii/kilim/kilim/tabs::{Tabs}
+import github.com/tuntii/kilim/kilim/text_area::{TextArea}
+import github.com/tuntii/kilim/kilim/textbox::{Textbox}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import app/command_cards::{CommandCards}
+import app/open_tabs::{FlatTabs}
+import app/lang::{t}
+import app/middle::{middle}
+import app/model::{Folder}
+import app/rows::{PairRows}
+import app/sign_in::{SignIn}
+import github.com/hakansen/kilim-winlook/ui/button::{button, ButtonVariant}
+
+pub class FolderPage
+  getter folder : Folder? = nil
+  getter name : Textbox
+  getter source : Label
+  getter vars : PairRows
+  getter auth : SignIn
+  getter catches : Checkbox
+  getter cards : CommandCards
+  getter again : Button
+  getter log : TextArea
+  # After every change by the user.
+  property on_change : (-> Nil)? = nil
+  @tabs : Tabs? = nil
+  @result : Widget? = nil
+
+  def initialize(mono : Face?)
+    # Fields take their callbacks when they are made, before there is a page to call.
+    change = nil.as(((Folder -> Nil) -> Nil)?)
+    put = ->(f : Folder -> Nil) { (c = change) ? c.call(f) : nil }
+    @name = Kilim.textbox(t("Name", "Ad"), on_change: ->(s : String) { put.call(->(f : Folder) { f.name = s; nil }) })
+    @name.spoken_name = t("Name of the folder", "Klasörün adı")
+    @source = Kilim.label("", muted: true)
+    @vars = PairRows.new('=', t("Write {{name}} in an address, a field, a header or the body, and the value goes there.", "Adreste, alanda, başlıkta ya da gövdede {{ad}} yazdığın yere değeri gelir."), t("+ Add a variable", "+ Değişken ekle"), t("name", "ad"), t("value", "değer"), ->(s : String) { put.call(->(f : Folder) { f.vars = s; nil }) })
+    @auth = SignIn.new(-> { put.call(->(f : Folder) { nil }) })
+    @catches = Kilim.checkbox(t("Take the token from the answer after a login", "Girişten sonra token'ı yanıttan kendisi alsın"), on_change: ->(on : Bool) { put.call(->(f : Folder) { f.catches = on; nil }) })
+    @cards = CommandCards.new(-> { put.call(->(f : Folder) { nil }) })
+    @again = button(t("Read again", "Yeniden oku"), ButtonVariant::Outline) { nil }
+    @log = Kilim.text_area(read_only: true, face: mono)
+    @log.spoken_name = t("Result of the command", "Komutun sonucu")
+    change = ->(how : Folder -> Nil) { changed(how) }
+  end
+
+  def changed(how : Folder -> Nil) : Nil
+    return unless f = @folder
+    how.call(f)
+    if done = @on_change
+      done.call
+    end
+  end
+
+  pub def show(f : Folder) : Nil
+    tell("") unless f == @folder
+    @folder = f
+    @name.text = f.name unless @name.text == f.name
+    @source.text = f.source
+    @again.visible = !f.source.empty?
+    @catches.checked = f.catches
+    @vars.fill(f.vars)
+    @auth.show(f)
+    @cards.show(f)
+  end
+
+  # How the command goes; there is no room for it before one has run.
+  pub def tell(text : String) : Nil
+    @log.text = text
+    if r = @result
+      r.visible = !text.empty?
+    end
+  end
+
+  # 0 variables, 1 sign-in, 2 commands.
+  pub def look_at(i : Int32) : Nil
+    if x = @tabs
+      x.pick(i)
+    end
+  end
+
+  pub def root : Widget
+    signing = Kilim.column([@auth.column, Kilim.row([@catches] of Widget, style: "padding 0 10 10 10")] of Widget, style: "gap 0")
+    result = Kilim.column([Kilim.label(t("Last run", "Son çalışma"), classes: "place"), @log] of Widget, spacing: 6, sizing: Kilim.fill(1_f32))
+    result.visible = false
+    @result = result
+    running = Kilim.column([Kilim.scroll(@cards.column, sizing: Kilim.fill(3_f32)), result] of Widget, spacing: 8, sizing: Kilim.fill)
+    # A change on one tab may show on another.
+    tabs = FlatTabs.new([t("Variables", "Değişkenler"), t("Sign-in", "Kimlik"), t("Commands", "Komutlar")], [Kilim.scroll(@vars.column), Kilim.scroll(signing), running] of Widget, on_change: ->(i : Int32) { (f = @folder) ? show(f) : nil; nil })
+    @tabs = tabs
+    @name.sizing = Kilim.fixed(240_f32)
+    @source.sizing = Kilim.fill
+    Kilim.column([middle([@name, @source, @again] of Widget), tabs] of Widget, spacing: 10, sizing: Kilim.fill, style: "padding 0 10 10 10")
+  end
+end

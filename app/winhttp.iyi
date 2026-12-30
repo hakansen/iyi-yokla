@@ -1,0 +1,137 @@
+# HTTPS through Windows' own library, for servers without TLS 1.3, the only one std/http has.
+# shortcut: a cancelled request keeps its thread until the server answers or 30 s are over.
+
+@[Unsafe("hands Windows its texts and buffers through raw pointers")]
+module app/winhttp
+
+import std/text
+import app/origin::{origin}
+
+@[Link("winhttp")]
+lib LibWinHttp
+  fun WinHttpOpen(agent : UInt16*, access : UInt32, proxy : UInt16*, bypass : UInt16*, flags : UInt32) : Void*
+  fun WinHttpSetTimeouts(h : Void*, resolve : Int32, connect : Int32, send : Int32, receive : Int32) : Int32
+  fun WinHttpSetOption(h : Void*, option : UInt32, value : Void*, size : UInt32) : Int32
+  fun WinHttpConnect(h : Void*, host : UInt16*, port : UInt16, reserved : UInt32) : Void*
+  fun WinHttpOpenRequest(h : Void*, verb : UInt16*, path : UInt16*, version : UInt16*, referrer : UInt16*, types : Void*, flags : UInt32) : Void*
+  fun WinHttpAddRequestHeaders(h : Void*, headers : UInt16*, length : UInt32, how : UInt32) : Int32
+  fun WinHttpSendRequest(h : Void*, headers : UInt16*, length : UInt32, body : Void*, size : UInt32, total : UInt32, context : UInt64) : Int32
+  fun WinHttpReceiveResponse(h : Void*, reserved : Void*) : Int32
+  fun WinHttpQueryHeaders(h : Void*, what : UInt32, name : UInt16*, into : Void*, size : UInt32*, index : UInt32*) : Int32
+  fun WinHttpReadData(h : Void*, into : Void*, size : UInt32, read : UInt32*) : Int32
+  fun WinHttpCloseHandle(h : Void*) : Int32
+end
+
+@[Link("kernel32")]
+lib LibWinHttpError
+  fun GetLastError : Int32
+end
+
+pub struct Got
+  getter status : Int32
+  # The lines after the first one.
+  getter headers : String
+  getter reason : String
+  getter body : String
+
+  def initialize(@status : Int32, @reason : String, @headers : String, @body : String)
+  end
+end
+
+# The answer, or the number Windows gives the failure. Redirects are not followed.
+pub def ask_windows(method : String, url : String, headers : Hash(String, String), body : String, timeout_ms : Int32, most : Int64) : Got | Int32
+  open = [] of Void*
+  got = talk(open, method, url, headers, body, timeout_ms, most)
+  open.reverse_each { |h| LibWinHttp.WinHttpCloseHandle(h) }
+  got
+end
+
+def talk(open : Array(Void*), method : String, url : String, headers : Hash(String, String), body : String, timeout_ms : Int32, most : Int64) : Got | Int32
+  none = Pointer(UInt16).new(0_u64)
+  nothing = Pointer(Void).new(0_u64)
+  host = origin(url).partition("://")[2].rpartition('@')[2]
+  port = 443_u16
+  if !host.ends_with?("]") && (at = host.rpartition(':')) && !at[1].empty?
+    host = at[0]
+    port = (n = at[2].to_i?) && n > 0 && n < 65_536 ? n.to_u16 : 443_u16
+  end
+  rest = url.partition("://")[2].partition('#')[0]
+  # The server's name ends at the first / or ?.
+  name = rest.split('/')[0].split('?')[0]
+  path = rest.partition(name)[2]
+  path = "/#{path}" unless path.starts_with?("/")
+  # WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+  session = LibWinHttp.WinHttpOpen(wide("yokla").to_unsafe, 4_u32, none, none, 0_u32)
+  return failure if session.address == 0
+  open << session
+  LibWinHttp.WinHttpSetTimeouts(session, timeout_ms, timeout_ms, timeout_ms, timeout_ms)
+  # WINHTTP_OPTION_SECURE_PROTOCOLS: TLS 1.2; the older ones are broken.
+  set(session, 84_u32, 0x800_u32)
+  there = LibWinHttp.WinHttpConnect(session, wide(host).to_unsafe, port, 0_u32)
+  return failure if there.address == 0
+  open << there
+  # WINHTTP_FLAG_SECURE
+  h = LibWinHttp.WinHttpOpenRequest(there, wide(method).to_unsafe, wide(path).to_unsafe, none, none, nothing, 0x0080_0000_u32)
+  return failure if h.address == 0
+  open << h
+  # WINHTTP_OPTION_DISABLE_FEATURE: cookies, redirects and signing in as the Windows user.
+  set(h, 63_u32, 7_u32)
+  # WINHTTP_OPTION_DECOMPRESSION: gzip and deflate.
+  set(h, 118_u32, 3_u32)
+  headers.each do |name, value|
+    line = wide("#{name}: #{value}")
+    # ADD | REPLACE
+    return failure if LibWinHttp.WinHttpAddRequestHeaders(h, line.to_unsafe, 0xffff_ffff_u32, 0xa000_0000_u32) == 0
+  end
+  size = body.bytesize.to_u32
+  return failure if LibWinHttp.WinHttpSendRequest(h, none, 0_u32, size == 0 ? nothing : body.to_unsafe.as(Void*), size, size, 0_u64) == 0
+  return failure if LibWinHttp.WinHttpReceiveResponse(h, nothing) == 0
+  # WINHTTP_QUERY_RAW_HEADERS_CRLF, first asked for its size in bytes.
+  need = Array(UInt32).new(1, 0_u32)
+  index = Pointer(UInt32).new(0_u64)
+  LibWinHttp.WinHttpQueryHeaders(h, 22_u32, none, nothing, need.to_unsafe, index)
+  raw = Array(UInt16).new((need[0] // 2).to_i32 + 1, 0_u16)
+  return failure if LibWinHttp.WinHttpQueryHeaders(h, 22_u32, none, raw.to_unsafe.as(Void*), need.to_unsafe, index) == 0
+  text = narrow(raw.first((need[0] // 2).to_i32))
+  first, _, lines = text.gsub("\r", "").strip.partition('\n')
+  words = first.split(' ')
+  bytes = [] of UInt8
+  part = Array(UInt8).new(65_536, 0_u8)
+  loop do
+    return failure if LibWinHttp.WinHttpReadData(h, part.to_unsafe.as(Void*), 65_536_u32, need.to_unsafe) == 0
+    n = need[0].to_i32
+    break if n == 0
+    n.times { |i| bytes << part[i] }
+    # ERROR_WINHTTP_RESPONSE_DRAIN_OVERFLOW
+    return 12184 if bytes.size.to_i64 > most
+  end
+  Got.new((words[1]? || "").to_i? || 0, words[2..]? ? words[2..].join(" ") : "", lines, String.new(bytes))
+end
+
+def set(h : Void*, option : UInt32, value : UInt32) : Nil
+  v = [value]
+  LibWinHttp.WinHttpSetOption(h, option, v.to_unsafe.as(Void*), 4_u32)
+end
+
+def failure : Int32
+  LibWinHttpError.GetLastError
+end
+
+def wide(s : String) : Array(UInt16)
+  all = [] of UInt16
+  s.each_char do |c|
+    n = c.ord
+    if n < 0x10000
+      all << n.to_u16
+    else
+      all << (0xd800 + ((n - 0x10000) >> 10)).to_u16 << (0xdc00 + ((n - 0x10000) & 0x3ff)).to_u16
+    end
+  end
+  all << 0_u16
+  all
+end
+
+# Headers are ASCII but for a few old servers' Latin letters, so no pairs are put together.
+def narrow(units : Array(UInt16)) : String
+  String.build { |o| units.each { |u| o << (u >= 0xd800_u16 && u < 0xe000_u16 ? '?' : u.to_i.chr) } }
+end

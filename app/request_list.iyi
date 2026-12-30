@@ -1,0 +1,372 @@
+# Requests, one line each: the method in its colour, the address, how it went, and for the
+# saved ones their last checks as bars. Only the lines in view are drawn.
+# shortcut: a screen reader does not hear the lines, until kilim lets a widget of the app's
+# own describe its rows.
+
+module app/request_list
+
+import std/float
+import std/math::{Math}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas}
+import github.com/tuntii/kilim/kilim/event::{Event, MouseDown, MouseUp, KeyDown}
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/style::{Cursor}
+import github.com/tuntii/kilim/kilim/widget::{Widget, Context, DragData}
+import github.com/tuntii/kilim/kilim/wrap
+import app/colors::{green, red, method_color}
+import app/model::{Beat, BEATS}
+import github.com/hakansen/kilim-winlook/ui/icon::{draw_icon}
+
+LINE_H = 46_f32
+# Segoe MDL2 Assets: ChevronDown, ChevronRight, Play.
+DOWN = 0xE70D
+RIGHT = 0xE76C
+PLAY = 0xE768
+BEAT_W = 6_f32
+
+pub struct Line
+  getter id : Int32
+  getter method : String
+  getter url : String
+  getter note : String
+  # nil while nothing is known.
+  getter ok : Bool?
+  getter beats : Array(Beat)
+  # In a tree: how far in it stands and, for one with others below it, whether they show.
+  getter depth : Int32
+  getter open : Bool?
+
+  def initialize(@id : Int32, @method : String, @url : String, @note : String, @ok : Bool?, @beats : Array(Beat) = [] of Beat, @depth : Int32 = 0, @open : Bool? = nil)
+  end
+end
+
+pub class RequestList < Widget
+  getter rows : Array(Line) = [] of Line
+  getter at : Int32? = nil
+  # They get the line's id.
+  property on_open : (Int32 -> Nil)? = nil
+  property empty_text : String = ""
+  @hover : Int32? = nil
+  @held : Int32? = nil
+
+  # With `beats` there is room for the bars.
+  def initialize(@beats : Bool)
+  end
+
+  def line_h : Float32
+    LINE_H
+  end
+
+  pub def style_type : String
+    "table-body"
+  end
+
+  pub def fill(rows : Array(Line)) : Nil
+    old = chosen
+    @rows = rows
+    @at = old ? rows.index { |r| r.id == old.id } : nil
+    @hover = nil if (h = @hover) && h >= rows.size
+    invalidate
+  end
+
+  pub def chosen : Line?
+    (i = @at) ? @rows[i]? : nil
+  end
+
+  pub def choose(id : Int32) : Nil
+    @at = @rows.index { |r| r.id == id }
+    invalidate
+  end
+
+  pub def focusable? : Bool
+    !@rows.empty?
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(0_f32, Math.max(line_h * @rows.size, line_h * 2))
+  end
+
+  def line_rect(i : Int32) : Rect
+    Rect.new(bounds.x, bounds.y + line_h * i, bounds.w, line_h)
+  end
+
+  def line_at(y : Float32) : Int32?
+    return nil if y < bounds.y
+    i = ((y - bounds.y) / line_h).to_i
+    i < @rows.size ? i : nil
+  end
+
+  pub def reveal_rect : Rect?
+    (i = @at) ? line_rect(i) : nil
+  end
+
+  pub def pointer_move(x : Float32, y : Float32) : Bool
+    i = line_at(y)
+    return false if i == @hover
+    @hover = i
+    true
+  end
+
+  pub def pointer_shape : Cursor
+    @hover ? Cursor::Pointer : Cursor::Default
+  end
+
+  pub def menu_press(x : Float32, y : Float32) : Bool
+    return false unless i = line_at(y)
+    @at = i
+    invalidate
+    true
+  end
+
+  pub def draw(c : Canvas) : Nil
+    s = style
+    if @rows.empty?
+      t = Kilim::Wrap.shorten(c, @empty_text, bounds.w - 24, s.font)
+      c.text(bounds.x + (bounds.w - c.measure(t, s.font).w) / 2, bounds.y + 28, t, s.muted, s.font)
+      return
+    end
+    @rows.size.times do |i|
+      r = line_rect(i)
+      draw_line(c, i, r) if c.visible?(r)
+    end
+  end
+
+  def draw_line(c : Canvas, i : Int32, r : Rect) : Nil
+    s = style
+    p = c.palette
+    row = @rows[i]
+    if i == @at
+      c.fill_rect(r, p.row_selected)
+    elsif hovered && i == @hover
+      c.fill_rect(r, p.row_hover)
+    end
+    c.fill_rect(Rect.new(r.x, r.y + r.h - 1 / c.density, r.w, 1 / c.density), s.border_color)
+    mark = case row.ok
+           when true  then green(p)
+           when false then red(p)
+           else            p.border
+           end
+    c.fill_round_rect(Rect.new(r.x + 10, r.y + 9, 4_f32, r.h - 18), 2_f32, mark)
+    x = r.x + 24
+    room = r.x + r.w - 12 - x
+    room -= BEATS * BEAT_W + 12 if @beats
+    lh = c.line_height(s.font)
+    y = r.y + r.h / 2 - lh - 1
+    bold = s.font.bolder
+    c.text(x, y, row.method, method_color(p, row.method), bold)
+    w = c.measure(row.method, bold).w + 7
+    c.text(x + w, y, Kilim::Wrap.shorten(c, row.url, room - w, s.font), s.color, s.font)
+    c.text(x, r.y + r.h / 2 + 1, Kilim::Wrap.shorten(c, row.note, room, s.font), s.muted, s.font)
+    draw_beats(c, row.beats, Rect.new(r.x + r.w - 12 - BEATS * BEAT_W, r.y + 8, BEATS * BEAT_W, r.h - 16)) if @beats
+    c.stroke_rect(r, p.focus_ring) if focused && i == @at
+  end
+
+  # The newest on the right; the slower, the higher.
+  def draw_beats(c : Canvas, beats : Array(Beat), r : Rect) : Nil
+    slowest = 1_i64
+    beats.each { |b| slowest = b.ms if b.ms > slowest }
+    BEATS.times do |i|
+      x = r.x + i * BEAT_W
+      n = i - (BEATS - beats.size)
+      if n < 0
+        c.fill_round_rect(Rect.new(x, r.y + r.h - 3, BEAT_W - 2, 3_f32), 1_f32, c.palette.border)
+        next
+      end
+      b = beats[n]
+      h = b.ok ? Math.max(5_f32, r.h * (b.ms.to_f64 / slowest.to_f64).to_f32) : r.h
+      c.fill_round_rect(Rect.new(x, r.y + r.h - h, BEAT_W - 2, h), 1_f32, b.ok ? green(c.palette) : red(c.palette))
+    end
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when MouseDown
+      return false unless e.button.left?
+      i = line_at(e.y)
+      @at = i
+      @held = i ? @rows[i].id : nil
+      invalidate
+      true
+    when MouseUp
+      held = @held
+      @held = nil
+      i = line_at(e.y)
+      press(@rows[i], e.x) if i && held == @rows[i].id
+      true
+    when KeyDown
+      last = @rows.size - 1
+      now = @at
+      to = case e.key
+           when .down?  then now ? now + 1 : 0
+           when .up?    then now ? now - 1 : last
+           when .home?  then 0
+           when .end?   then last
+           when .enter?
+             (r = chosen) && !e.repeat ? open(r) : nil
+             return true
+           else return false
+           end
+      if last >= 0
+        @at = to.clamp(0, last)
+        invalidate
+        reveal
+      end
+      true
+    else
+      false
+    end
+  end
+
+  def press(r : Line, x : Float32) : Nil
+    open(r)
+  end
+
+  def open(r : Line) : Nil
+    if f = @on_open
+      f.call(r.id)
+    end
+  end
+end
+
+TREE_H = 28_f32
+# How much further in each level stands.
+STEP_IN = 14_f32
+
+# Folders, their headings, commands and requests.
+pub class Tree < RequestList
+  property on_toggle : (Int32 -> Nil)? = nil
+  # Gets a folder's id and the number of the folder it was dropped before.
+  property on_move : ((Int32, Int32) -> Nil)? = nil
+  # Off while only some of the lines show.
+  property sortable : Bool = true
+  @dragged : Bool = false
+  # Where a dragged folder would go: before this line.
+  @gap : Int32? = nil
+
+  def initialize
+    super(false)
+  end
+
+  def line_h : Float32
+    TREE_H
+  end
+
+  def folder?(r : Line) : Bool
+    r.depth == 0 && !r.open.nil?
+  end
+
+  # Room below the last folder to drop one there.
+  pub def preferred(c : Canvas) : Size
+    s = super
+    @dragged ? Size.new(s.w, s.h + line_h * 3) : s
+  end
+
+  pub def drag_start(x : Float32, y : Float32) : DragData?
+    return nil unless @sortable && (i = line_at(y)) && folder?(@rows[i])
+    @dragged = true
+    invalidate
+    DragData.new("folder", ["#{@rows[i].id}"], @rows[i].url)
+  end
+
+  pub def drag_end(dropped : Bool) : Nil
+    @dragged = false
+    @held = nil
+    invalidate
+  end
+
+  pub def accepts_drop?(d : DragData) : Bool
+    d.kind == "folder"
+  end
+
+  # Before the folder the pointer is on, or after all that is in it.
+  pub def drag_over(d : DragData, x : Float32, y : Float32) : Nil
+    at = Math.min(((y - bounds.y) / line_h).to_i, @rows.size - 1)
+    first = at
+    while first > 0 && !folder?(@rows[first])
+      first -= 1
+    end
+    past = first + 1
+    while past < @rows.size && !folder?(@rows[past])
+      past += 1
+    end
+    @gap = y < bounds.y + line_h * (first + past) / 2 ? first : past
+    invalidate
+  end
+
+  pub def drag_leave : Nil
+    @gap = nil
+    invalidate
+  end
+
+  pub def drop(d : DragData, x : Float32, y : Float32) : Bool
+    return false unless (g = @gap) && (f = @on_move) && (id = d.items[0].to_i?)
+    f.call(id, @rows.first(g).count { |r| folder?(r) })
+    true
+  end
+
+  pub def draw(c : Canvas) : Nil
+    super
+    return unless g = @gap
+    y = Math.max(bounds.y + line_h * g - 1, bounds.y)
+    c.fill_rect(Rect.new(bounds.x + 6, y, bounds.w - 12, 2_f32), c.palette.accent)
+  end
+
+  def press(r : Line, x : Float32) : Nil
+    !r.open.nil? && x < bounds.x + 26 + r.depth * STEP_IN ? toggle(r) : open(r)
+  end
+
+  def toggle(r : Line) : Nil
+    if f = @on_toggle
+      f.call(r.id)
+    end
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    if e.is_a?(KeyDown) && (e.key.left? || e.key.right?) && (r = chosen)
+      toggle(r) if !r.open.nil? && r.open == e.key.left?
+      return true
+    end
+    super
+  end
+
+  def draw_line(c : Canvas, i : Int32, r : Rect) : Nil
+    s = style
+    p = c.palette
+    row = @rows[i]
+    if i == @at
+      c.fill_rect(r, p.row_selected)
+    elsif hovered && i == @hover
+      c.fill_rect(r, p.row_hover)
+    end
+    x = r.x + 10 + row.depth * STEP_IN
+    y = r.y + (r.h - c.line_height(s.font)) / 2
+    right = r.x + r.w - 12
+    unless (open = row.open).nil?
+      draw_icon(c, open ? DOWN : RIGHT, Rect.new(x, r.y, 12_f32, r.h), s.muted, 9_f32)
+      x += 18
+      font = row.depth == 0 ? s.font.bolder : s.font
+      n = c.measure(row.note, s.font).w
+      c.text(right - n, y, row.note, s.muted, s.font)
+      c.text(x, y, Kilim::Wrap.shorten(c, row.url, right - n - 8 - x, font), s.color, font)
+      c.stroke_rect(r, p.focus_ring) if focused && i == @at
+      return
+    end
+    unless (ok = row.ok).nil?
+      c.fill_round_rect(Rect.new(right - 6, r.y + r.h / 2 - 3, 6_f32, 6_f32), 3_f32, ok ? green(p) : red(p))
+      right -= 14
+    end
+    if row.method.empty?
+      draw_icon(c, PLAY, Rect.new(x, r.y, 12_f32, r.h), p.accent, 10_f32)
+      x += 18
+    else
+      bold = s.font.bolder
+      c.text(x, y, row.method, method_color(p, row.method), bold)
+      x += 52
+    end
+    url = Kilim::Wrap.shorten(c, row.url, right - x, s.font)
+    c.text(x, y, url, s.color, s.font)
+    x += c.measure(url, s.font).w + 8
+    c.text(x, y, Kilim::Wrap.shorten(c, row.note, right - x, s.font), s.muted, s.font) if right - x > 40
+    c.stroke_rect(r, p.focus_ring) if focused && i == @at
+  end
+end

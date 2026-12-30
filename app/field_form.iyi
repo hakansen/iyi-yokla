@@ -1,0 +1,68 @@
+# A line to fill in for each field of a request.
+
+module app/field_form
+
+import std/text
+import github.com/tuntii/kilim
+import github.com/tuntii/kilim/kilim/box::{Box}
+import github.com/tuntii/kilim/kilim/textbox::{Textbox}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import app/lang::{t}
+import app/middle::{middle}
+import app/model::{Field}
+
+pub class FieldForm
+  getter column : Box
+  getter boxes : Array(Textbox) = [] of Textbox
+
+  def initialize(@on_change : Field -> Nil)
+    @column = Kilim.column([] of Widget, spacing: 6, style: "padding 10 12 10 10")
+  end
+
+  pub def fill(fields : Array(Field)) : Nil
+    @column.clear
+    @boxes.clear
+    if fields.empty?
+      @column.add(Kilim.label(t("This request has nothing to fill in. Fields come from an API description, or from {names} in the address.", "Bu istekte doldurulacak alan yok. Alanlar API tanımından ya da adresteki {ad} yazımından gelir."), wrap: true, muted: true))
+      return
+    end
+    ["path", "query", "header", "cookie", "form", "body"].each do |place|
+      some = fields.select { |f| f.place == place }
+      next if some.empty?
+      @column.add(Kilim.label(title(place), classes: "place"))
+      some.each { |f| @column.add(line(f)) }
+    end
+  end
+
+  def title(place : String) : String
+    case place
+    when "path"   then t("Path", "Yol")
+    when "query"  then t("Query", "Sorgu")
+    when "header" then t("Headers", "Başlıklar")
+    when "cookie" then t("Cookies", "Çerezler")
+    when "form"   then t("Form", "Form")
+    else               t("Body", "Gövde")
+    end
+  end
+
+  def line(f : Field) : Widget
+    change = @on_change
+    typed = ->(s : String) { f.value = s; change.call(f); nil }
+    options = f.kind == "boolean" ? ["true", "false"] : f.options
+    # Free to type in as well, for a {{variable}}.
+    box = if options.empty?
+            Kilim.textbox(f.kind, on_change: typed).as(Textbox)
+          else
+            Kilim.autocomplete(options, options.join(", "), on_pick: ->(i : Int32) { typed.call(options[i]); nil }, on_change: typed).as(Textbox)
+          end
+    box.sizing = Kilim.fill(3_f32)
+    box.text = f.value
+    box.spoken_name = f.name
+    @boxes << box
+    name = Kilim.label(f.required ? "#{f.name} *" : f.name)
+    name.sizing = Kilim.fixed(150_f32)
+    note = Kilim.label(f.note, muted: true)
+    note.sizing = Kilim.fill(2_f32)
+    middle([name, box, note] of Widget)
+  end
+end

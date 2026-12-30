@@ -1,0 +1,26 @@
+# A row whose texts stand at the middle of the fields and buttons beside them. kilim's own
+# gives every child the whole height, and a label writes at the top of it.
+
+module app/middle
+
+import github.com/tuntii/kilim/kilim/box::{Box, Axis}
+import github.com/tuntii/kilim/kilim/canvas::{Canvas}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/label::{Label}
+import github.com/tuntii/kilim/kilim/widget::{Widget, Sizing}
+
+pub class Middle < Box
+  pub def layout(r : Rect, c : Canvas) : Nil
+    super
+    children.each do |w|
+      next unless w.is_a?(Label) && w.visible
+      b = w.bounds
+      h = w.cached_preferred(c).h
+      w.place(Rect.new(b.x, b.y + (b.h - h) / 2, b.w, h), c) if h < b.h
+    end
+  end
+end
+
+pub def middle(children : Array(Widget), spacing : Float32 = 8_f32) : Middle
+  Middle.new(Axis::Row, children, nil, spacing, Sizing.fit)
+end

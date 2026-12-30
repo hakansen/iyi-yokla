@@ -1,0 +1,93 @@
+# Tokens in an answer: which there are, and until when a JWT is good.
+
+module app/tokens
+
+import std/base64::{Base64}
+import std/json::{JSON, Any}
+import std/text
+import app/request::{Answer}
+
+# The first of these an answer has is the token.
+NAMES = ["accesstoken", "bearertoken", "authtoken", "jwttoken", "bearer", "jwt", "token", "idtoken"]
+
+pub def plain_name(s : String) : String
+  s.downcase.gsub("_", "").gsub("-", "").gsub(" ", "")
+end
+
+# Whether a field with this name or description is meant for the token.
+pub def token_name?(name : String) : Bool
+  NAMES.includes?(plain_name(name))
+end
+
+# {variable, value} for each one found.
+pub def tokens_in(a : Answer) : Array(Tuple(String, String))
+  found = {} of String => String
+  if doc = JSON.parse?(a.text)
+    walk(doc, 0, found)
+  end
+  a.headers.split('\n').each do |l|
+    name, _, v = l.partition(':')
+    keep(found, "accesstoken", v) if ["authorization", "x-auth-token", "x-access-token"].includes?(name.strip.downcase)
+  end
+  all = [] of Tuple(String, String)
+  NAMES.each do |n|
+    if v = found[n]?
+      all << {"token", v}
+      break
+    end
+  end
+  if v = found["refreshtoken"]?
+    all << {"refresh_token", v}
+  end
+  all
+end
+
+# Not into lists: a list of things with tokens is not a login.
+def walk(v : Any, depth : Int32, found : Hash(String, String)) : Nil
+  return unless h = v.as_h?
+  h.each do |k, x|
+    n = plain_name(k)
+    if (s = x.as_s?) && (n == "refreshtoken" || NAMES.includes?(n))
+      keep(found, n, s)
+    elsif depth < 3
+      walk(x, depth + 1, found)
+    end
+  end
+end
+
+def keep(found : Hash(String, String), name : String, text : String) : Nil
+  v = text.strip
+  v = v.partition(' ')[2].strip if v.downcase.starts_with?("bearer ")
+  return if v.size < 8 || v.includes?(" ") || found.has_key?(name)
+  found[name] = v
+end
+
+# When a JWT ends, in seconds since 1970; nil for one that does not say, or is none.
+pub def ends_at(token : String) : Int64?
+  parts = token.split('.')
+  return nil unless parts.size == 3
+  s = parts[1].gsub("-", "+").gsub("_", "/")
+  s += "=" * ((4 - s.size % 4) % 4)
+  raw = Base64.decode?(s)
+  return nil unless raw.is_a?(String) && (doc = JSON.parse?(raw)) && doc.as_h? && (e = doc["exp"]?)
+  e.as_i64?
+end
+
+# $.a.b[0] of a JSON text.
+pub def at_path(text : String, path : String) : String?
+  return nil unless v = JSON.parse?(text)
+  path.lchop('$').gsub("[", ".").gsub("]", "").split('.').each do |step|
+    next if step.empty?
+    if list = v.as_a?
+      i = step.to_i?
+      return nil unless i && (x = list[i]?)
+      v = x
+    elsif h = v.as_h?
+      return nil unless x = h[step]?
+      v = x
+    else
+      return nil
+    end
+  end
+  v.as_s? || JSON.to_json(v)
+end

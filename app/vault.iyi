@@ -1,0 +1,45 @@
+# Text that only this user of this Windows can read again (DPAPI).
+
+@[Unsafe("hands Windows structures through raw pointers")]
+module app/vault
+
+import std/base64::{Base64}
+
+@[Link("crypt32")]
+lib LibVault
+  fun CryptProtectData(data : Void*, name : Void*, more : Void*, reserved : Void*, prompt : Void*, flags : UInt32, out : Void*) : Int32
+  fun CryptUnprotectData(data : Void*, name : Void*, more : Void*, reserved : Void*, prompt : Void*, flags : UInt32, out : Void*) : Int32
+end
+
+@[Link("kernel32")]
+lib LibVaultFree
+  fun LocalFree(p : Void*) : Void*
+end
+
+pub def sealed(text : String) : String?
+  (s = turned(text, true)) ? Base64.encode(s) : nil
+end
+
+pub def unsealed(text : String) : String?
+  raw = Base64.decode?(text)
+  raw.is_a?(String) ? turned(raw, false) : nil
+end
+
+def turned(text : String, seal : Bool) : String?
+  # DATA_BLOB: size at 0, address at 8.
+  from = Array(UInt64).new(2, 0_u64)
+  from[0] = text.bytesize.to_u64
+  from[1] = text.to_unsafe.address
+  to = Array(UInt64).new(2, 0_u64)
+  none = Pointer(Void).new(0_u64)
+  a = from.to_unsafe.as(Void*)
+  b = to.to_unsafe.as(Void*)
+  # CRYPTPROTECT_UI_FORBIDDEN
+  ok = seal ? LibVault.CryptProtectData(a, none, none, none, none, 1_u32, b) : LibVault.CryptUnprotectData(a, none, none, none, none, 1_u32, b)
+  return nil if ok == 0
+  size = (to[0] & 0xffff_ffff_u64).to_i32
+  p = Pointer(UInt8).new(to[1])
+  s = String.new(size) { |into| size.times { |i| into[i] = p[i] }; nil }
+  LibVaultFree.LocalFree(p.as(Void*))
+  s
+end

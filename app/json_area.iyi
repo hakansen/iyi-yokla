@@ -1,0 +1,157 @@
+# A text area that colours JSON, XML and code, and shows the partner of the bracket at the
+# caret. `draw` follows the one of kilim's TextArea.
+
+module app/json_area
+
+import std/float
+import github.com/tuntii/kilim/kilim/canvas::{Canvas, Color}
+import github.com/tuntii/kilim/kilim/geom::{Rect}
+import github.com/tuntii/kilim/kilim/text_area::{TextArea}
+import github.com/tuntii/kilim/kilim/event::{Event}
+import github.com/tuntii/kilim/kilim/widget::{Context}
+import app/colors::{green, orange, blue, violet, red}
+import app/json_parts::{Part}
+import app/markup::{Language, pieces, pair_at}
+
+# shortcut: a line longer than this stays in one colour, as it is read anew for each picture.
+LONGEST = 5_000
+# shortcut: in a longer text no bracket is matched, as each move of the caret reads all of it.
+MOST_MATCHED = 500_000
+
+pub class JsonArea < TextArea
+  getter language : Language = Language::Plain
+  # Where something is wrong with the text.
+  property flaw : Int32? = nil
+  # Told when a selection begins or ends.
+  property on_select : (Bool -> Nil)? = nil
+  @told : Bool = false
+  @pair : Tuple(Int32, Int32?)? = nil
+  @pair_for : Int32 = -1
+
+  # Also to be set when the text changed.
+  pub def language=(l : Language) : Nil
+    @language = l
+    @pair_for = -1
+    tell_selected
+    invalidate
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    done = super
+    tell_selected
+    done
+  end
+
+  def tell_selected : Nil
+    some = !@edit.selection.nil?
+    return if some == @told
+    @told = some
+    if f = @on_select
+      f.call(some)
+    end
+  end
+
+  pub def draw(c : Canvas) : Nil
+    return super if @language.plain? || @edit.size == 0
+    st = style
+    draw_shadow(c, bounds, st.radius, st)
+    st.paint_background(c, bounds, st.radius)
+    draw_border(c, bounds, st.radius, st.border_color, st)
+    clip = bounds.inset(st.padding.l / 2)
+    c.push_clip(clip)
+    x0 = bounds.x + st.padding.l
+    draw_pair(c)
+    k = ((clip.y - line_y(0)) / @lh).floor.to_i
+    k = 0 if k < 0
+    last = ((clip.y + clip.h - line_y(0)) / @lh).floor.to_i
+    last = @lines.size - 1 if last > @lines.size - 1
+    while k <= last
+      draw_selected(c, x0, k)
+      draw_line(c, x0, k)
+      k += 1
+    end
+    if focused && @caret_visible && (r = caret_rect)
+      draw_caret(c, r)
+    end
+    c.pop_clip
+    draw_scroll_thumb(c, @offset, view_h, @lines.size * @lh)
+  end
+
+  def draw_pair(c : Canvas) : Nil
+    if f = @flaw
+      underline(c, f)
+    end
+    return unless focused && @edit.selection.nil? && @edit.size < MOST_MATCHED
+    if @pair_for != caret
+      @pair_for = caret
+      @pair = @language.json? ? pair_at(text.chars, caret) : nil
+    end
+    return unless p = @pair
+    return underline(c, p[0]) unless other = p[1]
+    look = part_style("selection")
+    [p[0], other].each do |i|
+      text_rects(i, i + 1).each { |r| look.faded(c) { c.fill_rect(r, look.background) } }
+    end
+  end
+
+  def underline(c : Canvas, i : Int32) : Nil
+    text_rects(i, i + 1).each { |r| c.fill_rect(Rect.new(r.x, r.y + r.h - 2, r.w, 2_f32), red(c.palette)) }
+  end
+
+  def draw_selected(c : Canvas, x0 : Float32, k : Int32) : Nil
+    return unless s = @edit.selection
+    l = @lines[k]
+    a = s[0] > l.start ? s[0] : l.start
+    b = s[1] < l.stop ? s[1] : l.stop
+    return if a >= b
+    look = part_style("selection")
+    @edit.spans(c, l.start, l.stop, a, b).each do |q|
+      look.faded(c) { c.fill_rect(Rect.new(x0 + q[0], line_y(k), q[1], @lh), look.background) }
+    end
+  end
+
+  def draw_line(c : Canvas, x0 : Float32, k : Int32) : Nil
+    l = @lines[k]
+    # A line broken to fit is read from its first piece on.
+    first = k
+    while first > 0 && @lines[first - 1].stop == @lines[first].start
+      first -= 1
+    end
+    from = @lines[first].start
+    y = line_y(k)
+    color = style.color
+    if l.stop - from > LONGEST
+      c.text(x0, y, @edit.join(l.start, l.stop), color, font)
+      return
+    end
+    at = l.start
+    pieces(@edit.join(from, k + 1 < @lines.size && @lines[k + 1].start == l.stop ? l.stop + 1 : l.stop), @language).each do |p|
+      a = from + p.from
+      b = from + p.upto
+      next if b <= l.start
+      a = l.start if a < l.start
+      b = l.stop if b > l.stop
+      break if a >= b
+      piece(c, x0, y, k, at, a, color)
+      piece(c, x0, y, k, a, b, color_of(c, p.part))
+      at = b
+    end
+    piece(c, x0, y, k, at, l.stop, color)
+  end
+
+  def piece(c : Canvas, x0 : Float32, y : Float32, k : Int32, a : Int32, b : Int32, color : Color) : Nil
+    return if a >= b
+    l = @lines[k]
+    return unless s = @edit.spans(c, l.start, l.stop, a, b)[0]?
+    c.text(x0 + s[0], y, @edit.join(a, b), color, font)
+  end
+
+  def color_of(c : Canvas, p : Part) : Color
+    case p
+    when Part::Name   then blue(c.palette)
+    when Part::Text   then green(c.palette)
+    when Part::Number then orange(c.palette)
+    else                   violet(c.palette)
+    end
+  end
+end

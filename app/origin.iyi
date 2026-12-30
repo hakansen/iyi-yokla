@@ -1,0 +1,19 @@
+# Whole addresses, and the server they name.
+
+module app/origin
+
+import std/text
+
+# "localhost:3000" is http, any other address without a scheme https.
+pub def full_url(typed : String) : String
+  url = typed.strip
+  return url if url.empty? || url.includes?("://")
+  host = url.split('/')[0].split('?')[0].split(':')[0]
+  "#{host == "localhost" || host.starts_with?("127.") || url.starts_with?("[::1]") ? "http" : "https"}://#{url}"
+end
+
+# Scheme, host and port.
+pub def origin(url : String) : String
+  scheme, _, rest = full_url(url).partition("://")
+  "#{scheme}://#{rest.split('/')[0].split('?')[0].split('#')[0]}".downcase
+end

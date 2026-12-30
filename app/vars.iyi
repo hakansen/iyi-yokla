@@ -1,0 +1,63 @@
+# {{name}} in a request, and the lines of a folder that say what stands for it.
+
+module app/vars
+
+import std/base64::{Base64}
+import std/json::{JSON}
+import std/text
+
+pub def value_of(vars : String, name : String) : String?
+  vars.split('\n').each do |l|
+    n, eq, v = l.partition('=')
+    return v.strip if !eq.empty? && n.strip == name
+  end
+  # What Basic authentication sends, from the two variables the user fills in.
+  if name == "basic" && (user = value_of(vars, "user")) && !user.empty?
+    return Base64.encode("#{user}:#{value_of(vars, "password") || ""}")
+  end
+  nil
+end
+
+pub def with_value(vars : String, name : String, value : String) : String
+  lines = vars.split('\n')
+  line = "#{name} = #{value.gsub("\r", "").gsub("\n", " ")}"
+  i = lines.index { |l| (p = l.partition('=')) && !p[1].empty? && p[0].strip == name }
+  if i
+    lines[i] = line
+    return lines.join("\n")
+  end
+  vars.strip.empty? ? line : "#{vars.rstrip}\n#{line}"
+end
+
+pub struct Missing
+  getter name : String
+
+  def initialize(@name : String)
+  end
+end
+
+# The text with every {{name}} filled in, or the first one that has no value. In JSON the
+# values are escaped, so that a quote in one does not end the text it stands in.
+pub def filled(text : String, vars : String, json : Bool = false, depth : Int32 = 0) : String | Missing
+  rest = text
+  done = String.build do |b|
+    loop do
+      before, open, after = rest.partition("{{")
+      b << before
+      break if open.empty?
+      name, close, tail = after.partition("}}")
+      if close.empty?
+        b << open << after
+        break
+      end
+      n = name.strip
+      v = value_of(vars, n)
+      return Missing.new(n) if v.nil? || v.empty? || depth > 5
+      inner = filled(v, vars, false, depth + 1)
+      return inner if inner.is_a?(Missing)
+      b << (json ? JSON.to_json(inner)[1...-1] : inner)
+      rest = tail
+    end
+  end
+  done
+end

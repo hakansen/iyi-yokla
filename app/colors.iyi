@@ -1,0 +1,35 @@
+# Colours that can be read as text on a light and on a dark ground.
+
+module app/colors
+
+import github.com/tuntii/kilim/kilim/canvas::{Color, Palette}
+
+pub def green(p : Palette) : Color
+  Color.hex(p.dark ? "#5cc9a0" : "#0b7a55")
+end
+
+pub def red(p : Palette) : Color
+  Color.hex(p.dark ? "#ff8a80" : "#c02a1e")
+end
+
+pub def orange(p : Palette) : Color
+  Color.hex(p.dark ? "#e8a860" : "#a04d00")
+end
+
+pub def blue(p : Palette) : Color
+  Color.hex(p.dark ? "#7ab8ff" : "#0b5cad")
+end
+
+pub def violet(p : Palette) : Color
+  Color.hex(p.dark ? "#c3a6ff" : "#6b3fc0")
+end
+
+pub def method_color(p : Palette, method : String) : Color
+  case method
+  when "GET"          then green(p)
+  when "POST"         then blue(p)
+  when "PUT", "PATCH" then orange(p)
+  when "DELETE"       then red(p)
+  else                     violet(p)
+  end
+end

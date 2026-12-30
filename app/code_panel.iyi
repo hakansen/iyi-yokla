@@ -1,0 +1,103 @@
+# At the right of a request: the same request as code, which runs here where its program is
+# installed.
+
+module app/code_panel
+
+import github.com/tuntii/kilim
+import github.com/tuntii/kilim/kilim/button::{Button}
+import github.com/tuntii/kilim/kilim/dropdown::{Dropdown}
+import github.com/tuntii/kilim/kilim/label::{Label}
+import github.com/tuntii/kilim/kilim/canvas::{Font}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import app/json_area::{JsonArea}
+import app/lang::{t}
+import app/markup::{Language}
+import app/middle::{middle}
+import app/request::{Ask}
+import app/run_code::{Job, program_at}
+import app/snippets::{Kind, kinds, snippet, runnable}
+import github.com/hakansen/kilim-winlook/ui/button::{button, ButtonVariant}
+import github.com/hakansen/kilim-winlook/ui/icon::{icon_button}
+
+# Segoe MDL2 Assets: ChromeClose.
+CLOSE = 0xE8BB
+
+pub class CodePanel
+  getter root : Widget
+  getter kind : Dropdown
+  getter code : JsonArea = JsonArea.new
+  getter output : JsonArea = JsonArea.new
+  getter run : Button
+  getter copy : Button
+  getter note : Label
+  property on_close : (-> Nil)? = nil
+  @kinds : Array(Kind) = kinds
+  @program : String? = nil
+  @ask : Ask? = nil
+  @out : Widget
+
+  def initialize(font : Font)
+    @kind = Kilim.dropdown(@kinds.map { |k| k.name }, sizing: Kilim.fill)
+    @kind.spoken_name = t("Language", "Dil")
+    [@code, @output].each { |a| a.read_only = true; a.font = font; a.sizing = Kilim.fill }
+    @code.spoken_name = t("Code", "Kod")
+    @output.spoken_name = t("Output", "Çıktı")
+    @run = button(t("Run", "Çalıştır"), ButtonVariant::Primary) { nil }
+    @copy = button(t("Copy", "Kopyala"), ButtonVariant::Outline) { nil }
+    @note = Kilim.label("", muted: true)
+    @note.wrap = true
+    heading = Kilim.label(t("Output", "Çıktı"))
+    heading.add_class("place")
+    @out = Kilim.column([heading, @output] of Widget, spacing: 4, sizing: Kilim.fill)
+    @out.visible = false
+    closed = nil.as((-> Nil)?)
+    @root = Kilim.column([
+      middle([@kind, icon_button(CLOSE, t("Close the code", "Kodu kapat")) { (f = closed) ? f.call : nil }] of Widget),
+      @code,
+      Kilim.row([@run, @copy] of Widget, spacing: 6),
+      @note,
+      @out,
+    ] of Widget, spacing: 8, sizing: Kilim.fill, style: "padding 8 10 10 0")
+    closed = -> { (f = @on_close) ? f.call : nil }
+    @kind.on_change = ->(i : Int32) { choose; nil }
+    choose
+  end
+
+  pub def choose : Nil
+    k = @kinds[@kind.selected]
+    @program = program_at(k.program)
+    @out.visible = false
+    write
+  end
+
+  # What stands in the way when it is a text.
+  pub def show(a : Ask | String) : Nil
+    @ask = a.is_a?(Ask) ? a : nil
+    @copy.disabled = @ask.nil?
+    write
+    @note.text = a if a.is_a?(String)
+  end
+
+  def write : Nil
+    k = @kinds[@kind.selected]
+    a = @ask
+    @code.text = a ? snippet(k.name, a) : ""
+    @code.language = Language::Code
+    @run.disabled = a.nil? || @program.nil?
+    @note.text = !k.note.empty? ? k.note : @program ? t("Runs here with #{k.program}.", "Burada #{k.program} ile çalışır.") : t("#{k.program} is not on this computer, so it can only be copied.", "Bu bilgisayarda #{k.program} yok, yalnızca kopyalanabilir.")
+  end
+
+  pub def job : Job?
+    return nil unless (a = @ask) && (p = @program)
+    k = @kinds[@kind.selected]
+    Job.new(p, k.ending, runnable(k.name, a))
+  end
+
+  pub def tell(text : String) : Nil
+    @output.text = text.empty? ? t("It wrote nothing.", "Bir şey yazmadı.") : text
+    @output.language = Language::Json
+    @out.visible = true
+    return unless text.includes?("No module named 'requests'")
+    @note.text = t("Python has no requests package yet: pip install requests", "Python'da requests paketi yok: pip install requests")
+  end
+end

@@ -1,0 +1,184 @@
+# Lines of text as rows of fields: variables, headers and rules.
+
+module app/rows
+
+import std/text
+import github.com/tuntii/kilim
+import github.com/tuntii/kilim/kilim/box::{Box}
+import github.com/tuntii/kilim/kilim/textbox::{Textbox}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import app/lang::{t}
+import app/middle::{middle}
+import github.com/hakansen/kilim-winlook/ui/button::{button, ButtonVariant}
+import github.com/hakansen/kilim-winlook/ui/icon::{icon_button, CLOSE}
+
+pub class Item
+  property a : String
+  property b : String
+  # A line that is no pair, such as a comment: not shown, but kept.
+  getter raw : String
+
+  def initialize(@a : String = "", @b : String = "", @raw : String = "")
+  end
+end
+
+pub abstract class Rows
+  getter column : Box
+  getter text : String = ""
+  getter boxes : Array(Textbox) = [] of Textbox
+  property on_focus : (Widget -> Nil)? = nil
+  @items : Array(Item) = [] of Item
+
+  def initialize(@intro : String, @add_text : String, @on_change : String -> Nil)
+    @column = Kilim.column([] of Widget, spacing: 6, style: "padding 10 12 10 10")
+    build
+  end
+
+  # A row's texts from its line; nil for a line that is none.
+  abstract def read(line : String) : Item?
+  abstract def written(i : Item) : String?
+  abstract def heading : Widget
+  abstract def cells(i : Item) : Array(Widget)
+
+  # Built again only when somebody else changed the text, as it would move the caret.
+  pub def fill(text : String) : Nil
+    return if text == @text
+    @text = text
+    @items = text.split('\n').reject { |l| l.strip.empty? }.map { |l| read(l) || Item.new(raw: l) }
+    build
+  end
+
+  pub def text=(s : String) : Nil
+    fill(s)
+  end
+
+  def build : Nil
+    @column.clear
+    @boxes.clear
+    @column.add(Kilim.label(@intro, wrap: true, muted: true))
+    shown = @items.select { |i| i.raw.empty? }
+    @column.add(heading) unless shown.empty?
+    shown.each do |i|
+      all = cells(i)
+      all << icon_button(CLOSE, t("Remove #{i.a}", "Sil: #{i.a}")) { drop(i) }
+      @column.add(middle(all))
+    end
+    @column.add(Kilim.row([button(@add_text, ButtonVariant::Outline) { add }] of Widget, style: "padding 4 0 0 0"))
+  end
+
+  pub def add : Nil
+    @items << fresh
+    build
+    if f = @on_focus
+      # The new row's first field.
+      f.call(@boxes[-per_row])
+    end
+  end
+
+  def fresh : Item
+    Item.new
+  end
+
+  def per_row : Int32
+    2
+  end
+
+  def drop(i : Item) : Nil
+    @items.delete(i)
+    build
+    changed
+  end
+
+  def changed : Nil
+    lines = [] of String
+    @items.each do |i|
+      l = i.raw.empty? ? written(i) : i.raw
+      lines << l if l
+    end
+    @text = lines.join("\n")
+    @on_change.call(@text)
+  end
+
+  def box(value : String, placeholder : String, name : String, secret : Bool = false, &on : String -> Nil) : Textbox
+    put = ->(s : String) { on.call(s); changed; nil }
+    b = secret ? Kilim.password(placeholder, on_change: put).as(Textbox) : Kilim.textbox(placeholder, on_change: put).as(Textbox)
+    b.text = value
+    b.spoken_name = name
+    @boxes << b
+    b
+  end
+
+  def titles(first : String, width : Float32, second : String) : Widget
+    a = Kilim.label(first, classes: "place")
+    a.sizing = Kilim.fixed(width)
+    Kilim.row([a, Kilim.label(second, classes: "place")] of Widget, spacing: 8)
+  end
+end
+
+NAME_W = 210_f32
+
+# A name and a value, with `sep` between them in the text.
+pub class PairRows < Rows
+  def initialize(@sep : Char, intro : String, add_text : String, @name_hint : String, @value_hint : String, on_change : String -> Nil)
+    super(intro, add_text, on_change)
+  end
+
+  def read(line : String) : Item?
+    a, sep, b = line.partition(@sep)
+    sep.empty? || a.strip.empty? || line.strip.starts_with?("#") ? nil : Item.new(a.strip, b.strip)
+  end
+
+  def written(i : Item) : String?
+    name = i.a.gsub(@sep.to_s, "").strip
+    return nil if name.empty?
+    @sep == '=' ? "#{name} = #{i.b.strip}".rstrip : "#{name}: #{i.b.strip}".rstrip
+  end
+
+  def heading : Widget
+    titles(t("Name", "Ad"), NAME_W, t("Value", "Değer"))
+  end
+
+  def cells(i : Item) : Array(Widget)
+    a = box(i.a, @name_hint, t("Name", "Ad")) { |s| i.a = s; nil }
+    a.sizing = Kilim.fixed(NAME_W)
+    b = box(i.b, @value_hint, i.a.empty? ? t("Value", "Değer") : i.a, secret: ["password", "secret"].includes?(i.a.downcase)) { |s| i.b = s; nil }
+    [a, b] of Widget
+  end
+end
+
+KINDS = ["status", "time", "contains"]
+
+# What an answer has to be like: see app/rules.
+pub class RuleRows < Rows
+  def read(line : String) : Item?
+    a, _, b = line.strip.partition(' ')
+    KINDS.includes?(a.downcase) ? Item.new(a.downcase, b.strip) : nil
+  end
+
+  def written(i : Item) : String?
+    i.b.strip.empty? ? nil : "#{i.a} #{i.b.strip}"
+  end
+
+  def fresh : Item
+    Item.new(KINDS[0])
+  end
+
+  def per_row : Int32
+    1
+  end
+
+  def heading : Widget
+    titles(t("What", "Neye bakılsın"), NAME_W, t("Expected", "Beklenen"))
+  end
+
+  def cells(i : Item) : Array(Widget)
+    kind = Kilim.dropdown([t("Status code", "Durum kodu"), t("Longest time (ms)", "En uzun süre (ms)"), t("Text in the answer", "Yanıtta geçen metin")], KINDS.index(i.a) || 0, on_change: ->(n : Int32) { i.a = KINDS[n]; build; changed; nil }, sizing: Kilim.fixed(NAME_W))
+    kind.spoken_name = t("What", "Neye bakılsın")
+    hint = case i.a
+           when "status" then t("200, or 2xx for all from 200 to 299", "200, ya da 200-299 arası için 2xx")
+           when "time"   then "500"
+           else               "\"ok\": true"
+           end
+    [kind, box(i.b, hint, t("Expected", "Beklenen")) { |s| i.b = s; nil }] of Widget
+  end
+end

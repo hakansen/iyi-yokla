@@ -1,0 +1,10 @@
+# What the program is, who made it and with what.
+
+module app/about
+
+pub VERSION = "0.13"
+pub SITE    = "hakan.sen.com.tr"
+pub REPO    = "github.com/hakansen/iyi-yokla"
+pub IYI     = "iyi.dev"
+pub KILIM   = "github.com/Tuntii/kilim"
+pub WINLOOK = "github.com/hakansen/kilim-winlook"

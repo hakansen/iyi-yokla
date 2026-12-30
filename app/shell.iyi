@@ -1,0 +1,84 @@
+# The window's icon, its place and its size on the display. Windows only.
+
+@[Unsafe("calls Windows with raw pointers")]
+module app/shell
+
+import std/float
+import std/math::{Math}
+import github.com/hakansen/kilim-winlook/ui/windows::{icon, on_message}
+import github.com/tuntii/kilim/kilim/win32
+import github.com/tuntii/kilim/kilim/window::{Window}
+import app/settings::{Settings}
+
+# In the title bar and the taskbar.
+pub def set_icon(win : Window, ico : String) : Nil
+  scale = LibWin.GetDpiForWindow(win.handle) / 96_f32
+  {16, 32}.each_with_index do |size, i|
+    # WM_SETICON, small and large. Windows has them until the program ends.
+    LibWin.SendMessageW(win.handle, 0x80_u32, i.to_u64, icon(ico, (size * scale).round.to_i).address.to_i64)
+  end
+end
+
+LEAST_W = 860
+LEAST_H = 560
+
+# Everything in the window at `percent` of its usual size.
+pub def zoom(win : Window, percent : Int32) : Nil
+  win.canvas.set_density(LibWin.GetDpiForWindow(win.handle) / 96_f32 * percent / 100)
+  # WM_SIZE: the window lays itself out anew, as its size in its own units is
+  # another now. min_size then looks at that.
+  LibWin.SendMessageW(win.handle, 5_u32, 0_u64, 0_i64)
+  room = room_for(win)
+  win.min_size = {Math.min(LEAST_W, room[0]), Math.min(LEAST_H, room[1])}
+end
+
+# How large the inside can be on this display, in the window's own units.
+pub def room_for(win : Window) : Tuple(Int32, Int32)
+  m = LibWin::MonitorInfo.new
+  m.cb_size = sizeof(LibWin::MonitorInfo).to_u32
+  return {LEAST_W, LEAST_H} if LibWin.GetMonitorInfoW(LibWin.MonitorFromWindow(win.handle, 2_u32), pointerof(m)) == 0
+  # The frame takes some of it.
+  d = win.density
+  {((m.work.right - m.work.left - 20) / d).to_i, ((m.work.bottom - m.work.top - 50) / d).to_i}
+end
+
+# On a display of another scale kilim takes that scale alone; this keeps the user's with it.
+pub def keep_zoom(win : Window, &percent : -> Int32) : Nil
+  on_message(win) do |msg, wp, lp|
+    # WM_DPICHANGED, with the place Windows proposes.
+    next false unless msg == 0x2E0
+    r = Pointer(LibWin::RectI).new(lp.unsafe_to_u64).value
+    LibWin.SetWindowPos(win.handle, Pointer(Void).new(0_u64), r.left, r.top, r.right - r.left, r.bottom - r.top, 0x14_u32) # NOZORDER | NOACTIVATE
+    zoom(win, percent.call)
+    true
+  end
+end
+
+# Notes where the window is; of a maximized or minimized one, where it goes back to.
+pub def note_place(win : Window, to : Settings) : Nil
+  p = LibWin::WindowPlacement.new
+  p.length = sizeof(LibWin::WindowPlacement).to_u32
+  return if LibWin.GetWindowPlacement(win.handle, pointerof(p)) == 0
+  r = p.normal
+  to.place = [r.left, r.top, r.right, r.bottom]
+  # SW_SHOWMAXIMIZED, or minimized with WPF_RESTORETOMAXIMIZED.
+  to.maximized = p.show_cmd == 3 || (p.show_cmd == 2 && p.flags & 2 != 0)
+end
+
+# Puts the window where it was. Windows moves it into sight when that display is gone.
+pub def put_back(win : Window, from : Settings) : Nil
+  p = LibWin::WindowPlacement.new
+  p.length = sizeof(LibWin::WindowPlacement).to_u32
+  LibWin.GetWindowPlacement(win.handle, pointerof(p))
+  r = LibWin::RectI.new
+  r.left = from.place[0]
+  r.top = from.place[1]
+  r.right = from.place[2]
+  r.bottom = from.place[3]
+  p.normal = r
+  p.flags = 0_u32
+  # SW_HIDE until the window is shown.
+  p.show_cmd = from.maximized ? 3_u32 : 0_u32
+  # Twice: on the way to a display of another scale Windows changes the size.
+  2.times { LibWin.SetWindowPlacement(win.handle, pointerof(p)) }
+end

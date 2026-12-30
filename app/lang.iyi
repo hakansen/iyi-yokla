@@ -1,0 +1,19 @@
+# The window's language: English until the user chooses Turkish in the settings.
+
+module app/lang
+
+pub class Lang
+  @@turkish : Bool = false
+
+  pub def self.turkish? : Bool
+    @@turkish
+  end
+
+  pub def self.turkish=(on : Bool) : Nil
+    @@turkish = on
+  end
+end
+
+pub def t(english : String, turkish : String) : String
+  Lang.turkish? ? turkish : english
+end

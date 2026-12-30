@@ -1,0 +1,106 @@
+# What each part of the window is for, a tab for each subject.
+
+module app/help_page
+
+import github.com/tuntii/kilim
+import github.com/tuntii/kilim/kilim/tabs::{Tabs}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import app/lang::{t}
+import app/open_tabs::{FlatTabs}
+
+pub enum Topic
+  Start
+  Folders
+  SignIn
+  Commands
+  Answer
+  Rules
+  Checks
+  Keys
+end
+
+pub class HelpPage
+  getter root : Widget
+  getter tabs : Tabs
+
+  def initialize
+    title = Kilim.label(t("Help", "Yardım"))
+    title.add_class("title")
+    # In the order of Topic.
+    @tabs = FlatTabs.new([t("Start", "Başlangıç"), t("Folders", "Klasörler"), t("Sign-in", "Kimlik"), t("Commands", "Komutlar"), t("Response", "Yanıt"), t("Rules", "Kurallar"), t("Checks", "Yokla"), t("Keys", "Tuşlar")], [
+      about([
+        {t("What Yokla does", "Yokla ne yapar"), t("It sends requests to an HTTP API and shows what comes back, so that you can try the API without writing code.", "Bir HTTP API'sine istek gönderir ve geleni gösterir. Böylece API'yi kod yazmadan denersin.")},
+        {t("Open API", "API aç"), t("Give the address of the server, or the address or file of its OpenAPI or Swagger description. Its requests are listed in a folder on the left, with fields to fill in.", "Sunucunun adresini ya da OpenAPI veya Swagger tanımının adresini, dosyasını ver. İstekleri solda bir klasörde, doldurulacak alanlarıyla listelenir.")},
+        {t("Send a request", "İstek göndermek"), t("Pick a request on the left, fill in its fields and press Send. A star marks a field that has to be filled in. The answer comes below.", "Soldan bir istek seç, alanlarını doldurup Gönder'e bas. Yıldızlı alanlar zorunludur. Yanıt altta görünür.")},
+        {t("A request of your own", "Kendi isteğin"), t("Press + and type the address. A {name} in it becomes a field. Save puts the request into a folder.", "+ düğmesine basıp adresi yaz. İçindeki {ad} bir alana dönüşür. Kaydet, isteği bir klasöre koyar.")},
+        {t("Fields, Body, Headers", "Alanlar, Gövde, Başlıklar"), t("Three parts of the same request. Fields is the easy way to fill it in. Body and Headers show the text that is sent, and you can change it there too.", "Aynı isteğin üç parçası. Alanlar doldurmanın kolay yoludur. Gövde ve Başlıklar gönderilecek metni gösterir, orada da değiştirebilirsin.")},
+      ]),
+      about([
+        {t("Folder", "Klasör"), t("Holds the requests of one API and what they share. Click it to see its variables, sign-in and commands. Drag it to move it, right-click it to rename or remove it.", "Bir API'nin isteklerini ve ortak ayarlarını tutar. Tıklayınca değişkenleri, kimliği ve komutları açılır. Sürükleyerek yerini değiştirir, sağ tıklayıp adını değiştirir ya da silersin.")},
+        {t("Variables", "Değişkenler"), t("A name and a value you use in many places. Write {{name}} in an address, a header, a field or the body, and the value goes there. {{base}} is the address of the server: change it once and every request goes to the other server.", "Birçok yerde kullandığın bir ad ve değer. Adreste, başlıkta, alanda ya da gövdede {{ad}} yazdığın yere değeri gelir. {{base}} sunucunun adresidir: bir kez değiştirirsen bütün istekler öteki sunucuya gider.")},
+        {t("Read again", "Yeniden oku"), t("Fetches the description once more. New requests come in, those the API no longer has go away, and what you filled in stays.", "Tanımı yeniden alır. Yeni istekler eklenir, API'den kalkanlar silinir, doldurdukların kalır.")},
+        {t("Sent", "Gönderilenler"), t("The requests you sent since the program was opened. Click one to bring it back.", "Programı açtığından beri gönderdiğin istekler. Tıklayınca geri gelir.")},
+      ]),
+      about([
+        {t("What it is for", "Ne işe yarar"), t("Many APIs want to know who asks. What you fill in here goes with every request of the folder, but only to the server of {{base}}.", "Birçok API kimin istediğini bilmek ister. Burada doldurduğun, klasörün her isteğiyle birlikte gider, ama yalnızca {{base}} sunucusuna.")},
+        {t("Bearer token or JWT", "Bearer token ya da JWT"), t("Send the login request of the API. When its answer has a token, it is filled in here by itself. You can also paste one.", "API'nin giriş isteğini gönder. Yanıtında token varsa buraya kendiliğinden yazılır. İstersen kendin de yapıştırabilirsin.")},
+        {t("User and password", "Kullanıcı ve parola"), t("For servers that ask for them with every request (Basic).", "Bunları her istekte isteyen sunucular için (Basic).")},
+        {t("API key", "API anahtarı"), t("A key the owner of the API gave you. Its name, and whether it goes in a header or in the address, stands in the API's own documentation.", "API sahibinin sana verdiği anahtar. Adı ve başlıkta mı adreste mi gideceği API'nin kendi belgesinde yazar.")},
+      ]),
+      about([
+        {t("What they are for", "Ne işe yarar"), t("A command sends several requests one after the other with one click, such as: log in, list the recipes, open the first one.", "Komut, birkaç isteği tek tıkla art arda gönderir. Örneğin: giriş yap, tarifleri listele, ilkini aç.")},
+        {t("Steps", "Adımlar"), t("Send a request, set a variable from the last answer, or wait. $.id is the id in the answer, and $[0].id the id of the first item of a list.", "İstek gönder, son yanıttan bir değişkene yaz ya da bekle. $.id yanıttaki id, $[0].id listenin ilk öğesinin id değeridir.")},
+        {t("Run", "Çalıştır"), t("The command stops at the first request that does not go well. Last run shows what happened. Commands also stand under the folder on the left, with a triangle.", "Komut, iyi gitmeyen ilk istekte durur. Son çalışma ne olduğunu gösterir. Komutlar solda klasörün altında da üçgenle görünür.")},
+      ]),
+      about([
+        {t("The line above the answer", "Yanıtın üstündeki satır"), t("The status, the time it took and the size. 200 to 299 means it went well, 400 to 499 that something in the request is wrong, 500 and above that the server failed.", "Durum kodu, geçen süre ve boyut. 200 ile 299 arası iyi gitti, 400 ile 499 arası istekte bir yanlış var, 500 ve üstü sunucu hata verdi demektir.")},
+        {t("Set variable", "Değişkene ata"), t("Select a value in the answer and this button appears. It keeps the value under a name, to use as {{name}} in other requests.", "Yanıtta bir değer seçince bu düğme çıkar. Değeri bir adla saklar, öteki isteklerde {{ad}} diye kullanırsın.")},
+        {t("</> Code", "</> Kod"), t("The same request as code in cURL, JavaScript, Python and others, to copy or run. Your token and passwords stand in it, so look before you share it.", "Aynı isteğin cURL, JavaScript, Python ve başka dillerde kodu. Kopyalar ya da çalıştırırsın. İçinde token'ın ve parolaların da yazar, paylaşmadan önce bak.")},
+        {t("Beautify", "Biçimlendir"), t("Lays out the JSON or XML of the body. An underline marks a bracket or tag without its partner.", "Gövdedeki JSON ya da XML'i düzenler. Altı çizili ayraç ya da etiketin eşi yoktur.")},
+      ]),
+      about([
+        {t("What they are for", "Ne işe yarar"), t("They say what a good answer looks like. After each send, Rule results shows which ones held.", "İyi bir yanıtın nasıl olacağını söyler. Her gönderimden sonra Kural sonuçları hangilerinin tuttuğunu gösterir.")},
+        {t("Kinds of rules", "Kural türleri"), t("The status code (200, or 2xx for all from 200 to 299), the longest time it may take, or a text the answer has to contain.", "Durum kodu (200 ya da 200 ile 299 arası için 2xx), en uzun süre ya da yanıtta geçmesi gereken bir metin.")},
+        {t("Without rules", "Kural yoksa"), t("Any status from 100 to 399 is good.", "100 ile 399 arasındaki her durum kodu iyi sayılır.")},
+      ]),
+      about([
+        {t("Watch", "Yokla düğmesi"), t("Puts a saved request on the Checks page, to see whether an address works and how fast it is without sending it by hand each time.", "Kayıtlı isteği Yokla sayfasına ekler. Bir adresin çalışıp çalışmadığını ve hızını, her seferinde elle göndermeden görürsün.")},
+        {t("When Watch is grey", "Düğme soluksa"), t("Only GET, HEAD and OPTIONS can be watched. The others, such as POST and DELETE, may change something on the server each time they are sent.", "Yalnızca GET, HEAD ve OPTIONS yoklanabilir. POST ve DELETE gibi ötekiler her gönderildiğinde sunucuda bir şeyi değiştirebilir.")},
+        {t("How often", "Ne sıklıkta"), t("Check now sends them all at once. Choose a time beside it to have them sent by themselves. Nothing is sent by itself until you do.", "Şimdi yokla hepsini hemen gönderir. Yanından bir süre seçersen kendiliğinden gönderilir. Seçmezsen kendiliğinden bir şey gitmez.")},
+        {t("Bars", "Çubuklar"), t("Each bar is one check. A higher one was slower, a red one did not go well. A message tells when an address stops working and when it is back.", "Her çubuk bir yoklamadır. Yüksek olan daha yavaş, kırmızı olan sorunludur. Bir adres bozulunca ve düzelince haber verilir.")},
+        {t("While the window is open", "Pencere açıkken"), t("Checks stop when you close Yokla, and the bars are gone.", "Yokla'yı kapatınca yoklama durur, çubuklar silinir.")},
+      ]),
+      Kilim.scroll(Kilim.column([
+        {"F1", t("Help for the page you are on", "Bulunduğun sayfanın yardımı")},
+        {"Ctrl+O", t("Open API", "API aç")},
+        {"Ctrl+N", t("New request", "Yeni istek")},
+        {"Ctrl+Enter", t("Send", "Gönder")},
+        {"Ctrl+S", t("Save", "Kaydet")},
+        {"Ctrl+W", t("Close the tab", "Sekmeyi kapat")},
+        {"Ctrl+L", t("Go to the address", "Adrese git")},
+        {"Ctrl+P", t("Find a request", "İstek ara")},
+        {"Ctrl+F", t("Find in the response", "Yanıtta ara")},
+        {"F3", t("Next place found", "Sonraki eşleşme")},
+        {"Ctrl+D", t("Set a variable from the selection", "Seçimi değişkene ata")},
+        {t("Ctrl+Comma", "Ctrl+Virgül"), t("Settings", "Ayarlar")},
+      ].map { |key, what| Kilim.row([key_name(key), Kilim.label(what, muted: true)] of Widget).as(Widget) }, spacing: 8, style: "padding 12 4 12 4")),
+    ] of Widget)
+    @root = Kilim.column([title, @tabs] of Widget, spacing: 10, sizing: Kilim.fill, style: "padding 8 10 10 12")
+  end
+
+  def key_name(key : String) : Widget
+    l = Kilim.label(key)
+    l.sizing = Kilim.fixed(110_f32)
+    l
+  end
+
+  def about(parts : Array(Tuple(String, String))) : Widget
+    Kilim.scroll(Kilim.column(parts.map do |name, text|
+      head = Kilim.label(name)
+      head.add_class("place")
+      said = Kilim.label(text, muted: true)
+      said.wrap = true
+      Kilim.column([head, said] of Widget, spacing: 4).as(Widget)
+    end, spacing: 16, style: "padding 12 4 12 4"))
+  end
+end

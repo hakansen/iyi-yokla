@@ -1,0 +1,129 @@
+# Sends HTTP requests, checks their answers and keeps an eye on the addresses you save.
+#
+#     iyi build --release yokla.iyi -o Yokla.exe
+#
+# An address as the argument is put in the field.
+
+module yokla
+
+import std/list::{List}
+import std/math::{Math}
+import std/time::{Time}
+import github.com/tuntii/kilim
+import github.com/tuntii/kilim/kilim/event::{Key}
+import github.com/tuntii/kilim/kilim/theme::{DARK, LIGHT}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import github.com/tuntii/kilim/kilim/window::{Window}
+import app/lang::{Lang}
+import app/store::{Store}
+import app/screen::{Screen, Page, Sent, News, STYLE}
+import app/settings::{Settings}
+import app/shell::{set_icon, zoom, keep_zoom, room_for, note_place, put_back}
+import app/window_app::{console?}
+import app/worker::{answer_asks, answer_rounds}
+import github.com/hakansen/kilim-winlook/ui/windows::{use_segoe_ui, look_native}
+
+ICO = {{ read_file("#{__DIR__}/assets/yokla.ico") }}
+
+# The screen in the window; another one after a change of the language.
+class Shown
+  property screen : Screen
+
+  def initialize(@screen : Screen)
+  end
+end
+
+def keep_place(win : Window, settings : Settings, file : String) : Nil
+  note_place(win, settings)
+  settings.write(file)
+end
+
+def main : Int32
+  console?
+  use_segoe_ui
+  folder = "#{ENV["LOCALAPPDATA"]? || "."}\\Yokla"
+  settings_file = "#{folder}\\settings.json"
+  settings = Settings.load(settings_file)
+  Lang.turkish = settings.turkish
+  asks = Channel(Sent).new(1)
+  stops = Channel(Int32).new(8)
+  rounds = Channel(List(Sent)).new(1)
+  store = Store.new("#{folder}\\folders.dat")
+  make = -> { Screen.new(store, ->(s : Sent) { asks.send(s); nil }, ->(id : Int32) { stops.send(id); nil }, ->(l : List(Sent)) { rounds.send(l); nil }, settings) }
+  shown = Shown.new(make.call)
+  shown.screen.write_address(Program.args[0]? || "")
+  frame = Kilim.column([shown.screen.root] of Widget, style: "gap 0")
+  win = Kilim.window("Yokla", 1120, 740, frame, show: false)
+  look_native(win, 1120, 740, STYLE)
+  set_icon(win, ICO)
+  # In place of look_native's, which follows Windows alone.
+  win.on_system_dark { |dark| win.palette = dark ? DARK : LIGHT if settings.theme == "system" }
+  dress = -> do
+    dark = settings.theme == "dark" || (settings.theme == "system" && win.system_dark?)
+    win.palette = dark ? DARK : LIGHT
+    zoom(win, settings.size)
+  end
+  changed = nil.as((-> Nil)?)
+  attach = ->(s : Screen) do
+    s.ui = win.ui
+    s.on_pick_file = -> { win.open_file(types: {"OpenAPI" => ["json", "yaml", "yml"]}) { |path| shown.screen.read_file(path); nil }; nil }
+    s.choices.on_change = -> { (f = changed) ? f.call : nil }
+    nil
+  end
+  changed = -> do
+    dress.call
+    if Lang.turkish? != settings.turkish
+      Lang.turkish = settings.turkish
+      old = shown.screen
+      fresh = make.call
+      frame.clear
+      frame.add(fresh.root)
+      attach.call(fresh)
+      fresh.take_over(old)
+      fresh.look(Page::Settings)
+      shown.screen = fresh
+    end
+    shown.screen.tell_not_kept unless settings.write(settings_file)
+    nil
+  end
+  attach.call(shown.screen)
+  dress.call
+  keep_zoom(win) { settings.size }
+  if settings.place.empty?
+    room = room_for(win)
+    win.resize(Math.min(1120, room[0]), Math.min(740, room[1]))
+  else
+    put_back(win, settings)
+    zoom(win, settings.size)
+  end
+  win.on_close { keep_place(win, settings, settings_file); true }
+  # Windows itself ends: nothing after `run` happens.
+  win.on_end { keep_place(win, settings, settings_file); shown.screen.write }
+  news = win.inbox(News) { |n| shown.screen.hear(n); nil }
+  win.every(1000) { shown.screen.tick(Time.monotonic_nanoseconds.to_i64 // 1_000_000_000, Time.local.to_unix) }
+  win.shortcut(Key::Enter) { shown.screen.submit }
+  win.shortcut(Key::L) { shown.screen.to_address }
+  win.shortcut(Key::S) { shown.screen.save }
+  win.shortcut(Key::N) { shown.screen.fresh }
+  win.shortcut(Key::O) { shown.screen.ask_for_api }
+  win.shortcut(Key::W) { shown.screen.close_tab }
+  win.shortcut(Key::P) { win.ui.focus(shown.screen.filter) }
+  win.shortcut(Key::F) { shown.screen.to_search }
+  win.shortcut(Key::D) { shown.screen.ask_for_name }
+  win.shortcut(Key::Comma) { shown.screen.look(Page::Settings) }
+  win.shortcut(Key::F1, primary: false) { shown.screen.help }
+  win.shortcut(Key::F3, primary: false) { shown.screen.find_next }
+  win.show
+  win.ui.focus(shown.screen.url)
+  group do |g|
+    g.spawn(unit: :new) { answer_asks(asks, stops, news); nil }
+    g.spawn(unit: :new) { answer_rounds(rounds, news); nil }
+    win.run
+    shown.screen.write
+    # Also ends the requests that still wait.
+    g.cancel_children
+  end
+  0
+end
+
+exit main

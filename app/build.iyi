@@ -1,0 +1,166 @@
+# From a route with its fields, and its folder, to the request that is sent.
+
+module app/build
+
+import std/json::{JSON, Any}
+import std/text
+import app/lang::{t}
+import app/model::{Folder, Route, Field}
+import app/origin::{origin}
+import app/pretty::{pretty}
+import app/request::{Ask}
+import app/vars::{filled, value_of, Missing}
+
+pub struct Refused
+  getter why : String
+
+  def initialize(@why : String)
+  end
+end
+
+pub def prepare(folder : Folder?, r : Route) : Ask | Refused
+  vars = folder ? folder.vars : ""
+  url = filled(r.url.strip, vars)
+  return no_value(url) if url.is_a?(Missing)
+  query = [] of String
+  heads = [] of String
+  cookies = [] of String
+  form = [] of String
+  r.fields.each do |f|
+    v = filled(f.value, vars)
+    if v.is_a?(Missing)
+      return no_value(v) if f.required
+      v = ""
+    end
+    if v.empty?
+      return Refused.new(t("Fill in #{f.name}", "#{f.name} alanını doldur")) if f.required && f.place != "body"
+      next
+    end
+    case f.place
+    when "path"   then url = url.gsub("{#{f.name}}", encoded(v))
+    when "query"  then values(f, v).each { |x| query << "#{encoded(f.name)}=#{encoded(x)}" }
+    when "form"   then values(f, v).each { |x| form << "#{encoded(f.name)}=#{encoded(x)}" }
+    when "header" then heads << "#{f.name}: #{one_line(v)}"
+    when "cookie" then cookies << "#{f.name}=#{one_line(v)}"
+    end
+  end
+  heads << "Cookie: #{cookies.join("; ")}" unless cookies.empty?
+  typed = filled(r.headers, vars)
+  return no_value(typed) if typed.is_a?(Missing)
+  heads = typed.split('\n').map { |l| l.strip }.reject { |l| l.empty? } + heads
+  if folder && !r.plain && ours?(url, vars)
+    folder.auth.split('\n').each do |line|
+      l = filled(line.strip, vars)
+      # A line whose variable is still empty is left out: that is how one logs in.
+      next if l.is_a?(Missing) || l.empty?
+      if l.starts_with?("?")
+        name, _, v = l.lchop('?').partition('=')
+        query << "#{encoded(name)}=#{encoded(v)}"
+      else
+        heads << one_line(l) unless heads.any? { |h| name_of(h) == name_of(l) }
+      end
+    end
+  end
+  unless query.empty?
+    base, hash, mark = url.partition('#')
+    url = "#{base}#{base.includes?("?") ? "&" : "?"}#{query.join("&")}#{hash}#{mark}"
+  end
+  json = json?(r.body)
+  raw = r.body
+  # A number that is a variable stands as text in the body, and goes out as the number.
+  r.fields.each do |f|
+    next unless f.place == "body" && ["integer", "number", "boolean"].includes?(f.kind) && (v = field_text(raw, f.name)) && v.starts_with?("{{") && v.ends_with?("}}")
+    raw = pretty(raw).gsub("\"#{f.name}\": \"#{v}\"", "\"#{f.name}\": #{v}")
+  end
+  body = form.empty? ? filled(raw, vars, json) : form.join("&")
+  return no_value(body) if body.is_a?(Missing)
+  heads << "Content-Type: application/json" if form.empty? && json && heads.none? { |h| name_of(h) == "content-type" }
+  Ask.new(r.method, url, heads.join("\n"), body, r.rules)
+end
+
+def no_value(m : Missing) : Refused
+  Refused.new(t("The variable #{m.name} has no value", "#{m.name} değişkeninin değeri yok"))
+end
+
+def name_of(header : String) : String
+  header.partition(':')[0].strip.downcase
+end
+
+def one_line(s : String) : String
+  s.gsub("\r", " ").gsub("\n", " ")
+end
+
+pub def json?(body : String) : Bool
+  b = body.strip
+  b.starts_with?("{") || b.starts_with?("[")
+end
+
+# A folder's token goes to its own server only, wherever else its requests may point.
+pub def ours?(url : String, vars : String) : Bool
+  base = filled("{{base}}", vars)
+  base.is_a?(String) && origin(url) == origin(base)
+end
+
+# a, b of a list field is two values.
+def values(f : Field, v : String) : Array(String)
+  f.kind == "array" ? v.split(',').map { |x| x.strip }.reject { |x| x.empty? } : [v]
+end
+
+pub def encoded(s : String) : String
+  String.build do |o|
+    s.each_byte do |b|
+      c = b.to_i.chr
+      if b < 0x80_u8 && (c.ascii_letter? || c.ascii_number? || "-_.~".includes?(c.to_s))
+        o << c
+      else
+        o << "%" << b.to_s(16).upcase.rjust(2, '0')
+      end
+    end
+  end
+end
+
+# The names in {braces} of an address, but not of {{variables}}.
+pub def path_names(url : String) : Array(String)
+  names = [] of String
+  rest = url
+  loop do
+    _, open, after = rest.partition('{')
+    return names if open.empty?
+    if after.starts_with?("{")
+      rest = after.partition("}}")[2]
+      next
+    end
+    name, close, tail = after.partition('}')
+    return names if close.empty?
+    names << name unless name.empty? || names.includes?(name)
+    rest = tail
+  end
+  names
+end
+
+# The body with one of its fields set; nil for a body that is no JSON object.
+pub def with_field(body : String, f : Field) : String?
+  doc = JSON.parse?(body.strip.empty? ? "{}" : body)
+  return nil unless doc && (h = doc.as_h?)
+  v = f.value.strip
+  value = case f.kind
+          when "integer"         then (n = v.to_i64?) ? Any.new(n) : nil
+          when "number"          then (n = v.to_f?) ? Any.new(n) : nil
+          when "boolean"         then v == "true" || v == "false" ? Any.new(v == "true") : nil
+          when "array", "object" then JSON.parse?(v)
+          else                        nil
+          end
+  if v.empty? && !f.required
+    h.delete(f.name)
+  else
+    # What is no number yet, or a variable, stands as text.
+    h[f.name] = value || Any.new(f.value)
+  end
+  pretty(JSON.to_json(h))
+end
+
+# The value a body has for a field, as the field shows it.
+pub def field_text(body : String, name : String) : String?
+  return nil unless (doc = JSON.parse?(body)) && (h = doc.as_h?) && (v = h[name]?)
+  v.as_s? || JSON.to_json(v)
+end

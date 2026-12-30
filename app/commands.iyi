@@ -1,0 +1,103 @@
+# A folder's short commands, one on each line:
+#
+#     login: POST /login > GET /me
+#     new pet: POST /pet > set id = $.id > wait 500 > GET /pet/{{id}}
+#
+# A step sends a request of the folder, by its method and path or by its name, sets a
+# variable, from the last answer or to a text, or waits some milliseconds.
+
+module app/commands
+
+import std/text
+import app/lang::{t}
+import app/model::{Folder, Route}
+
+pub enum StepKind
+  Send
+  Set
+  Wait
+end
+
+pub struct Step
+  getter kind : StepKind
+  getter route : Int32
+  # Path fields the command itself fills in.
+  getter given : Hash(String, String)
+  getter name : String
+  getter value : String
+  getter ms : Int32
+
+  def initialize(@kind : StepKind, @route : Int32 = 0, @given : Hash(String, String) = {} of String => String, @name : String = "", @value : String = "", @ms : Int32 = 0)
+  end
+end
+
+pub struct Command
+  getter name : String
+  getter steps : Array(Step)
+  # Why it cannot run.
+  getter wrong : String
+
+  def initialize(@name : String, @steps : Array(Step), @wrong : String = "")
+  end
+end
+
+pub def commands(f : Folder) : Array(Command)
+  all = [] of Command
+  f.commands.split('\n').each do |line|
+    name, colon, rest = line.partition(':')
+    next if colon.empty? || name.strip.empty? || line.strip.starts_with?("#")
+    steps = [] of Step
+    wrong = ""
+    parts = rest.split(" > ").reject { |x| x.strip.empty? }
+    wrong = t("no steps yet", "henüz adım yok") if parts.empty?
+    parts.each do |part|
+      s = step(f, part.strip)
+      s.is_a?(Step) ? (steps << s) : (wrong = s if wrong.empty?)
+    end
+    all << Command.new(name.strip, steps, wrong)
+  end
+  all
+end
+
+pub def step(f : Folder, text : String) : Step | String
+  word, _, rest = text.partition(' ')
+  rest = rest.strip
+  if word == "set"
+    name, eq, value = rest.partition('=')
+    return t("write set name = value", "set ad = değer yaz") if eq.empty? || name.strip.empty?
+    return Step.new(StepKind::Set, name: name.strip, value: value.strip)
+  elsif word == "wait"
+    ms = rest.to_i?
+    return ms && ms >= 0 && ms <= 600_000 ? Step.new(StepKind::Wait, ms: ms) : t("write wait 500", "wait 500 yaz")
+  end
+  f.routes.each { |r| return Step.new(StepKind::Send, r.id) if r.name == text }
+  # An exact path comes before one that a {field} makes fit.
+  best = nil.as(Step?)
+  f.routes.each do |r|
+    next unless r.method == word.upcase && (given = fits(path_of(r.url), rest))
+    return Step.new(StepKind::Send, r.id) if given.empty?
+    best ||= Step.new(StepKind::Send, r.id, given)
+  end
+  best || t("no request #{text}", "#{text} isteği yok")
+end
+
+pub def path_of(url : String) : String
+  u = url.strip
+  u = u.partition("}}")[2] if u.starts_with?("{{")
+  u = "/" + u.partition("://")[2].partition('/')[2] if u.includes?("://")
+  u.partition('?')[0]
+end
+
+# What the {fields} of a path are in a path written out; nil when it is another one.
+def fits(path : String, written : String) : Hash(String, String)?
+  a = path.split('/')
+  b = written.split('/')
+  return nil unless a.size == b.size
+  given = {} of String => String
+  a.each_with_index do |x, i|
+    next if x == b[i]
+    return nil unless x.starts_with?("{") && x.ends_with?("}") && !b[i].empty?
+    given[x[1...-1]] = b[i]
+  end
+  given
+end

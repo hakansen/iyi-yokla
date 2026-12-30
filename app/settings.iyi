@@ -1,0 +1,54 @@
+# What the user has chosen for the window, in a file of its own beside the folders.
+
+module app/settings
+
+import std/dir::{Dir}
+import std/file::{File}
+import std/file_utils
+import std/json::{JSON, serializable}
+
+pub THEMES = ["system", "light", "dark"]
+# Percent.
+pub SIZES = [100, 110, 125, 150, 175, 200]
+
+pub class Settings
+  property turkish : Bool = false
+  property theme : String = "system"
+  property size : Int32 = 100
+  # Where the window was: left, top, right, bottom; empty before its first end.
+  property place : Array(Int32) = [] of Int32
+  property maximized : Bool = false
+  derive serializable
+
+  def initialize
+  end
+
+  # Those of the file; what it lacks, or a value from elsewhere, is as at first.
+  pub def self.load(file : String) : Settings
+    text = File.read?(file)
+    fresh = Settings.new
+    return fresh unless text.is_a?(String) && (j = JSON.parse?(text))
+    fresh.turkish = (v = j["turkish"]?) ? v.as_bool? == true : false
+    theme = (v = j["theme"]?) ? v.as_s? : nil
+    fresh.theme = theme if theme && THEMES.includes?(theme)
+    size = (v = j["size"]?) ? v.as_i? : nil
+    fresh.size = size.to_i if size && SIZES.includes?(size)
+    fresh.maximized = (v = j["maximized"]?) ? v.as_bool? == true : false
+    place = [] of Int32
+    if (v = j["place"]?) && (sides = v.as_a?)
+      sides.each do |side|
+        n = side.as_i?
+        place << n.to_i if n && n > -100_000 && n < 100_000
+      end
+    end
+    fresh.place = place if place.size == 4 && place[2] > place[0] && place[3] > place[1]
+    fresh
+  end
+
+  # False when it could not be written.
+  pub def write(file : String) : Bool
+    folder = File.dirname(file)
+    Dir.mkdir_p(folder) unless Dir.exists?(folder)
+    File.write?(file, to_json).nil?
+  end
+end

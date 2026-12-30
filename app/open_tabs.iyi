@@ -1,0 +1,231 @@
+# The open requests, a tab each: the method in its colour, the address, and a cross to
+# close it. kilim's own tabs have neither colours nor a cross.
+# shortcut: a screen reader does not hear the tabs, as with app/request_list.
+
+module app/open_tabs
+
+import std/float
+import std/math::{Math}
+import github.com/tuntii/kilim/kilim/button
+import github.com/tuntii/kilim/kilim/canvas::{Canvas}
+import github.com/tuntii/kilim/kilim/event::{Event, MouseDown, KeyDown, Wheel}
+import github.com/tuntii/kilim/kilim/geom::{Rect, Size}
+import github.com/tuntii/kilim/kilim/style::{Cursor}
+import github.com/tuntii/kilim/kilim/tabs
+import github.com/tuntii/kilim/kilim/widget::{Widget, Context, Sizing}
+import github.com/tuntii/kilim/kilim/wrap
+import app/colors::{method_color}
+import github.com/hakansen/kilim-winlook/ui/icon::{draw_icon}
+
+TAB_H = 30_f32
+# The widest an address gets in its tab.
+NAME_W = 150_f32
+CLOSE_W = 24_f32
+LINE = 2_f32
+# Segoe MDL2 Assets: ChromeClose, Add.
+CLOSE = 0xE8BB
+ADD = 0xE710
+
+pub struct Tab
+  getter method : String
+  getter name : String
+
+  def initialize(@method : String, @name : String)
+  end
+end
+
+pub class OpenTabs < Widget
+  getter tabs : Array(Tab) = [] of Tab
+  getter at : Int32 = 0
+  # The one a right click was on.
+  getter pressed_at : Int32 = 0
+  property on_pick : (Int32 -> Nil)? = nil
+  property on_close : (Int32 -> Nil)? = nil
+  property on_new : (-> Nil)? = nil
+  # Where each tab starts, and where the last one ends.
+  @starts : Array(Float32) = [] of Float32
+  @offset : Float32 = 0_f32
+  @reveal : Bool = true
+  @last_w : Float32 = -1_f32
+  # Where the pointer is, for the tab and the cross under it.
+  @x : Float32 = -1_f32
+
+  def initialize
+  end
+
+  pub def style_type : String
+    "table-body"
+  end
+
+  pub def focusable? : Bool
+    true
+  end
+
+  pub def fill(tabs : Array(Tab), at : Int32) : Nil
+    @reveal = true if at != @at || tabs.size != @tabs.size
+    @tabs = tabs
+    @at = at
+    invalidate
+  end
+
+  pub def preferred(c : Canvas) : Size
+    Size.new(0_f32, TAB_H)
+  end
+
+  # Without the place of the +, which stays in view.
+  def view_w : Float32
+    Math.max(bounds.w - TAB_H, 0_f32)
+  end
+
+  pub def layout(r : Rect, c : Canvas) : Nil
+    @bounds = r
+    f = style.font
+    x = 0_f32
+    @starts = [x]
+    @tabs.each do |t|
+      x += 10 + c.measure(t.method, f.bolder).w + 6 + Math.min(c.measure(t.name, f).w, NAME_W) + CLOSE_W
+      @starts << x
+    end
+    if (@reveal || r.w != @last_w) && @at + 1 < @starts.size
+      @offset = Math.max(Math.min(@offset, @starts[@at]), @starts[@at + 1] - view_w)
+    end
+    @reveal = false
+    @last_w = r.w
+    @offset = @offset.clamp(0_f32, Math.max(x - view_w, 0_f32))
+  end
+
+  pub def tab_rect(i : Int32) : Rect
+    Rect.new(bounds.x + @starts[i] - @offset, bounds.y, @starts[i + 1] - @starts[i], TAB_H)
+  end
+
+  # Right after the last tab.
+  pub def add_rect : Rect
+    Rect.new(bounds.x + Math.min((@starts.last? || 0_f32) - @offset, view_w), bounds.y, TAB_H, TAB_H)
+  end
+
+  def tab_at(x : Float32) : Int32?
+    return nil if x >= bounds.x + view_w
+    @tabs.size.times { |i| return i if i + 1 < @starts.size && x >= tab_rect(i).x && x < tab_rect(i).x + tab_rect(i).w }
+    nil
+  end
+
+  def on_cross?(i : Int32, x : Float32) : Bool
+    r = tab_rect(i)
+    x >= r.x + r.w - CLOSE_W
+  end
+
+  pub def draw(c : Canvas) : Nil
+    s = style
+    p = c.palette
+    b = bounds
+    c.fill_rect(Rect.new(b.x, b.y + TAB_H - 1, b.w, 1_f32), p.border)
+    over = hovered ? tab_at(@x) : nil
+    c.push_clip(Rect.new(b.x, b.y, view_w, TAB_H))
+    @tabs.each_with_index do |t, i|
+      break if i + 1 >= @starts.size
+      r = tab_rect(i)
+      next unless c.visible?(r)
+      if i == @at
+        c.fill_rect(r, p.row_selected)
+        c.fill_rect(Rect.new(r.x, r.y + r.h - LINE, r.w, LINE), p.accent)
+      elsif i == over
+        c.fill_rect(r, p.row_hover)
+      end
+      y = r.y + (r.h - c.line_height(s.font)) / 2
+      bold = s.font.bolder
+      c.text(r.x + 10, y, t.method, method_color(p, t.method), bold)
+      x = r.x + 16 + c.measure(t.method, bold).w
+      c.text(x, y, Kilim::Wrap.shorten(c, t.name, NAME_W, s.font), i == @at ? s.color : s.muted, s.font)
+      if i == @at || i == over
+        cross = Rect.new(r.x + r.w - CLOSE_W + 3, r.y + 6, 18_f32, 18_f32)
+        c.fill_round_rect(cross, 3_f32, p.border) if i == over && on_cross?(i, @x)
+        draw_icon(c, CLOSE, cross, s.muted, 8_f32)
+      end
+      # Between two that are not the active one.
+      c.fill_rect(Rect.new(r.x + r.w - 1, r.y + 8, 1_f32, r.h - 16), p.border) if i != @at && i + 1 != @at
+      c.stroke_rect(r, p.focus_ring) if focused && i == @at
+    end
+    c.pop_clip
+    r = add_rect
+    c.fill_rect(Rect.new(r.x, r.y, r.w, r.h - 1), p.row_hover) if hovered && @x >= r.x && @x < r.x + r.w
+    draw_icon(c, ADD, r, s.muted, 11_f32)
+  end
+
+  pub def pointer_move(x : Float32, y : Float32) : Bool
+    @x = x
+    true
+  end
+
+  pub def pointer_shape : Cursor
+    Cursor::Pointer
+  end
+
+  pub def menu_press(x : Float32, y : Float32) : Bool
+    return false unless i = tab_at(x)
+    @pressed_at = i
+    true
+  end
+
+  pub def handle(e : Event, ui : Context) : Bool
+    case e
+    when Wheel
+      @offset -= ui.wheel_by(e.dy, view_w)
+      invalidate
+      true
+    when MouseDown
+      return false if e.button.right?
+      if i = tab_at(e.x)
+        e.button.middle? || on_cross?(i, e.x) ? tell(@on_close, i) : tell(@on_pick, i)
+      elsif e.x >= add_rect.x && e.x < add_rect.x + TAB_H && (f = @on_new)
+        f.call
+      end
+      true
+    when KeyDown
+      case e.key
+      when .left?   then tell(@on_pick, @at - 1) if @at > 0
+      when .right?  then tell(@on_pick, @at + 1) if @at + 1 < @tabs.size
+      when .delete? then tell(@on_close, @at)
+      else               return false
+      end
+      true
+    else
+      false
+    end
+  end
+
+  def tell(f : (Int32 -> Nil)?, i : Int32) : Nil
+    f ? f.call(i) : nil
+  end
+end
+
+# Switches between the pages of the window; the one in view has the class "on".
+pub class PageButton < Kilim::Button::Button
+  def initialize(text : String)
+    super(text, -> { nil })
+    add_class("ghost")
+    add_class("sm")
+  end
+
+  pub def draw(c : Canvas) : Nil
+    super
+    c.fill_rect(Rect.new(bounds.x, bounds.y + bounds.h - LINE, bounds.w, LINE), c.palette.accent) if has_class?("on")
+  end
+end
+
+# kilim draws the ground of the chosen tab narrower than the tab, and its line narrower still.
+# Here both are as wide as the tab: the style leaves the ground to this and widens the line.
+pub class FlatTabs < Kilim::Tabs::Tabs
+  def initialize(titles : Array(String), pages : Array(Widget), on_change : (Int32 -> Nil)? = nil)
+    super(titles, pages, 0, on_change)
+    self.sizing = Sizing.fill
+  end
+
+  pub def draw(c : Canvas) : Nil
+    if @selected < @titles.size
+      c.push_clip(view)
+      c.fill_rect(tab_rect(@selected), c.palette.row_selected)
+      c.pop_clip
+    end
+    super
+  end
+end

@@ -1,0 +1,50 @@
+# Which characters of a line of laid out JSON are a name, a text, a number or a word.
+
+module app/json_parts
+
+pub enum Part
+  Name
+  Text
+  Number
+  Word
+end
+
+pub struct Span
+  getter from : Int32
+  getter upto : Int32
+  getter part : Part
+
+  def initialize(@from : Int32, @upto : Int32, @part : Part)
+  end
+end
+
+pub def parts(line : String) : Array(Span)
+  s = line.chars
+  all = [] of Span
+  i = 0
+  while i < s.size
+    from = i
+    c = s[i]
+    if c == '"'
+      i += 1
+      while i < s.size && s[i] != '"'
+        i += s[i] == '\\' ? 2 : 1
+      end
+      i = i + 1 < s.size ? i + 1 : s.size
+      all << Span.new(from, i, i < s.size && s[i] == ':' ? Part::Name : Part::Text)
+    elsif c == '-' || c.ascii_number?
+      while i < s.size && (s[i].ascii_letter? || s[i].ascii_number? || s[i] == '-' || s[i] == '+' || s[i] == '.')
+        i += 1
+      end
+      all << Span.new(from, i, Part::Number)
+    elsif c.ascii_letter?
+      while i < s.size && s[i].ascii_letter?
+        i += 1
+      end
+      all << Span.new(from, i, Part::Word)
+    else
+      i += 1
+    end
+  end
+  all
+end

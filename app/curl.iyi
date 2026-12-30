@@ -1,0 +1,24 @@
+# The request as a curl command for a POSIX shell, such as Git Bash.
+
+module app/curl
+
+import std/text
+import app/origin::{full_url}
+import app/request::{Ask}
+
+pub def curl(a : Ask) : String
+  parts = ["curl"]
+  if a.method == "HEAD"
+    parts << "-I"
+  elsif a.method != "GET" || !a.body.empty?
+    parts << "-X #{a.method}"
+  end
+  parts << quoted(full_url(a.url))
+  a.headers.split('\n').each { |l| parts << "-H #{quoted(l.strip)}" unless l.strip.empty? }
+  parts << "--data-raw #{quoted(a.body)}" unless a.body.empty?
+  parts.join(" ")
+end
+
+def quoted(s : String) : String
+  "'#{s.gsub("'", "'\\''")}'"
+end

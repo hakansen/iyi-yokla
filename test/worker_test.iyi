@@ -1,0 +1,54 @@
+module test/worker_test
+
+import std/http::{Server, Request, Response}
+import std/list::{List}
+import std/socket::{IyiSocket}
+import std/time::{Time}
+import github.com/tuntii/kilim/kilim/testing::{expect, expect_eq}
+import app/request::{Ask}
+import app/screen::{Sent, News}
+import app/worker::{answer_asks, answer_rounds}
+
+AT = "127.0.0.1:47392"
+
+def reply(r : Request) : Response
+  sleep 4000 if r.path == "/slow"
+  Response.new(200, r.path)
+end
+
+test "a request can be cancelled, and the next one is sent" do
+  listener = IyiSocket.listen("127.0.0.1", 47_392)
+  asks = Channel(Sent).new(4)
+  stops = Channel(Int32).new(8)
+  rounds = Channel(List(Sent)).new(1)
+  news = Channel(News).new(8)
+  got = [] of String
+  from = Time.monotonic_nanoseconds
+  group do |g|
+    g.spawn { Server.serve(listener) { |r| reply(r) }; nil }
+    g.spawn(unit: :new) { answer_asks(asks, stops, news); nil }
+    g.spawn(unit: :new) { answer_rounds(rounds, news); nil }
+    ask = ->(id : Int32, path : String) { Sent.new(id, Ask.new("GET", "#{AT}#{path}", "", "")) }
+    stops.send(99) # of a request long over
+    asks.send(ask.call(1, "/slow"))
+    sleep 300
+    stops.send(1)
+    asks.send(ask.call(2, "/a"))
+    asks.send(ask.call(3, "/b"))
+    2.times do
+      n = news.receive
+      got << "#{n.sent.id} #{n.answer.text}" if n.is_a?(News)
+    end
+    rounds.send(List(Sent).new([ask.call(7, "/x"), ask.call(8, "/y"), ask.call(9, "/z")]))
+    3.times do
+      n = news.receive
+      got << "#{n.sent.id} #{n.answer.text}" if n.is_a?(News)
+    end
+    g.cancel_children
+  end
+  listener.close
+  ms = (Time.monotonic_nanoseconds - from) // 1_000_000
+  expect_eq got.first(2), ["2 /a", "3 /b"], "the cancelled one is not answered"
+  expect_eq got.last(3).sorted, ["7 /x", "8 /y", "9 /z"], "a round"
+  expect ms < 3500, "nobody waited for the slow one: #{ms} ms"
+end

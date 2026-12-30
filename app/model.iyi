@@ -1,0 +1,90 @@
+# Folders, their requests and the fields of those: what is kept on the disk.
+
+module app/model
+
+import std/json::{JSON, serializable}
+import std/text
+import app/request::{Answer}
+
+# How many checks of each request are kept, until the program ends.
+pub BEATS = 30
+
+pub struct Beat
+  getter ok : Bool
+  getter status : Int32
+  getter ms : Int64
+
+  def initialize(@ok : Bool, @status : Int32, @ms : Int64)
+  end
+end
+
+# One thing to fill in.
+pub class Field
+  getter name : String = ""
+  # path, query, header, cookie, body or form.
+  getter place : String = ""
+  # string, integer, number, boolean, array or object.
+  getter kind : String = "string"
+  getter required : Bool = false
+  getter note : String = ""
+  getter options : Array(String) = [] of String
+  property value : String = ""
+  derive serializable
+
+  def initialize(@name : String, @place : String, @kind : String = "string", @required : Bool = false, @note : String = "", @options : Array(String) = [] of String, @value : String = "")
+  end
+end
+
+pub class Route
+  property id : Int32 = 0
+  property name : String = ""
+  # The heading it stands under in its folder.
+  getter tag : String = ""
+  property method : String = "GET"
+  property url : String = ""
+  property headers : String = ""
+  property body : String = ""
+  property rules : String = ""
+  property fields : Array(Field) = [] of Field
+  # Sent without the folder's own headers, as a login is.
+  getter plain : Bool = false
+  # On the Checks page.
+  property watched : Bool = false
+  @[JSON::Field(ignore: true)]
+  getter beats : Array(Beat) = [] of Beat
+  derive serializable
+
+  def initialize(@name : String, @tag : String, @method : String, @url : String, @headers : String = "", @body : String = "", @rules : String = "", @fields : Array(Field) = [] of Field, @plain : Bool = false)
+  end
+
+  # Only what changes nothing on the server is sent without the user asking for it.
+  pub def safe? : Bool
+    ["GET", "HEAD", "OPTIONS"].includes?(@method)
+  end
+
+  pub def add(ok : Bool, a : Answer) : Nil
+    @beats << Beat.new(ok, a.status, a.ms)
+    @beats = @beats.last(BEATS)
+  end
+end
+
+pub class Folder
+  property id : Int32 = 0
+  property name : String = ""
+  # The file or address of the API description it was made from.
+  property source : String = ""
+  # name = value, one on each line.
+  property vars : String = ""
+  # Header lines, or ?name=value, that go with every request to {{base}}.
+  property auth : String = ""
+  # See app/commands.
+  property commands : String = ""
+  # Whether a token in an answer goes into the variables by itself.
+  property catches : Bool = true
+  property open : Bool = true
+  property routes : Array(Route) = [] of Route
+  derive serializable
+
+  def initialize(@name : String)
+  end
+end

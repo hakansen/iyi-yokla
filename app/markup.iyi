@@ -1,0 +1,409 @@
+# JSON and XML as people write them: which it is, where a bracket or a tag has no partner,
+# how it is laid out, and what each piece of a line is. {{variables}} may stand anywhere.
+
+module app/markup
+
+import std/json::{JSON}
+import std/set
+import std/text
+import app/json_parts::{Span, Part, parts}
+import app/lang::{t}
+import app/pretty::{pretty}
+
+pub enum Language
+  Plain
+  Json
+  Xml
+  # The samples of app/snippets.
+  Code
+end
+
+pub struct Problem
+  # The character it is at.
+  getter at : Int32
+  getter why : String
+
+  def initialize(@at : Int32, @why : String)
+  end
+end
+
+pub def language_of(text : String) : Language
+  s = text.lstrip
+  return Language::Json if s.starts_with?("{") || s.starts_with?("[")
+  s.starts_with?("<") ? Language::Xml : Language::Plain
+end
+
+# HTML has tags that nothing closes.
+def html?(text : String) : Bool
+  s = text.lstrip.chars.first(15).join.downcase
+  s.starts_with?("<!doctype html") || s.starts_with?("<html")
+end
+
+pub def problem_in(text : String) : Problem?
+  return nil if html?(text)
+  case language_of(text)
+  when .json? then json_problem(text)
+  when .xml?  then xml_problem(text)
+  else             nil
+  end
+end
+
+# Laid out; as it was when something is wrong with it.
+pub def laid_out(text : String) : String
+  return text if html?(text) || problem_in(text)
+  case language_of(text)
+  when .json? then pretty(text)
+  when .xml?  then pretty_xml(text)
+  else             text
+  end
+end
+
+# "3:14", the line and the place in it, counted from 1.
+pub def place_of(text : String, at : Int32) : String
+  before = text.chars.first(at)
+  line = before.count { |c| c == '\n' } + 1
+  "#{line}:#{at - ((n = before.rindex('\n')) ? n + 1 : 0) + 1}"
+end
+
+enum Want
+  Value
+  ValueOrEnd
+  Key
+  KeyOrEnd
+  Colon
+  Next
+end
+
+def json_problem(text : String) : Problem?
+  s = text.chars
+  open = [] of Int32
+  want = Want::Value
+  i = 0
+  while i < s.size
+    c = s[i]
+    if c.ascii_whitespace?
+      i += 1
+      next
+    end
+    from = i
+    return Problem.new(i, t("nothing may follow here", "buradan sonra bir şey gelmemeli")) if open.empty? && want.next?
+    if c == '}' || c == ']'
+      last = open.last?
+      return Problem.new(i, t("#{c} closes nothing", "#{c} açılmamış")) unless last
+      pair = s[last] == '{' ? '}' : ']'
+      return Problem.new(i, t("#{pair} is expected here, not #{c}", "burada #{c} değil #{pair} olmalı")) unless c == pair
+      return Problem.new(i, want.colon? ? t("a : is missing before #{c}", "#{c} öncesinde : eksik") : t("a value is missing before #{c}, or there is a comma too many", "#{c} öncesinde değer eksik ya da fazladan virgül var")) unless want.next? || want.value_or_end? || want.key_or_end?
+      open.pop
+      want = Want::Next
+      i += 1
+    elsif c == ','
+      return Problem.new(i, t("a comma is not expected here", "burada virgül olmamalı")) unless want.next?
+      want = s[open.last] == '{' ? Want::Key : Want::Value
+      i += 1
+    elsif c == ':'
+      return Problem.new(i, t("a : is not expected here", "burada : olmamalı")) unless want.colon?
+      want = Want::Value
+      i += 1
+    else
+      return Problem.new(i, t("a comma is missing before this", "bundan önce virgül eksik")) if want.next?
+      return Problem.new(i, t("a : is missing before this", "bundan önce : eksik")) if want.colon?
+      name = want.key? || want.key_or_end?
+      if c == '{' && s[i + 1]? == '{'
+        while i < s.size && !(s[i] == '}' && s[i + 1]? == '}')
+          i += 1
+        end
+        return Problem.new(from, t("{{ is not closed", "{{ kapanmamış")) if i >= s.size
+        i += 2
+      elsif c == '"'
+        i += 1
+        while i < s.size && s[i] != '"' && s[i] != '\n'
+          i += s[i] == '\\' ? 2 : 1
+        end
+        return Problem.new(from, t("the quote is not closed", "tırnak kapanmamış")) if i >= s.size || s[i] == '\n'
+        i += 1
+      elsif name
+        return Problem.new(i, t("a name in quotes is expected", "tırnak içinde bir ad olmalı"))
+      elsif c == '{' || c == '['
+        open << i
+        want = c == '{' ? Want::KeyOrEnd : Want::ValueOrEnd
+        i += 1
+        next
+      else
+        while i < s.size && !s[i].ascii_whitespace? && !",:]}[{\"".includes?(s[i].to_s)
+          i += 1
+        end
+        word = s[from...i].join
+        return Problem.new(from, t("#{word} is no JSON value; texts need quotes", "#{word} bir JSON değeri değil, metinler tırnak ister")) unless ["true", "false", "null"].includes?(word) || JSON.parse?("[#{word}]")
+      end
+      want = name ? Want::Colon : Want::Next
+    end
+  end
+  return Problem.new(open.last, t("#{s[open.last]} is not closed", "#{s[open.last]} kapanmamış")) unless open.empty?
+  nil
+end
+
+# A piece of XML: a tag with its < and >, or what stands between two.
+struct Bit
+  getter from : Int32
+  getter text : String
+  # 1 opens, -1 closes, 0 does neither; nil for a text.
+  getter turn : Int32?
+  getter name : String
+
+  def initialize(@from : Int32, @text : String, @turn : Int32?, @name : String = "")
+  end
+end
+
+def bits(text : String) : Array(Bit) | Problem
+  s = text.chars
+  all = [] of Bit
+  i = 0
+  while i < s.size
+    from = i
+    if s[i] != '<'
+      while i < s.size && s[i] != '<'
+        i += 1
+      end
+      all << Bit.new(from, s[from...i].join, nil)
+      next
+    end
+    ending = [{"<!--", "-->"}, {"<![CDATA[", "]]>"}, {"<?", "?>"}].find { |e| s[i, e[0].size].join == e[0] }
+    if ending
+      i += ending[0].size
+      last = ending[1]
+      while i < s.size && s[i, last.size].join != last
+        i += 1
+      end
+      return Problem.new(from, t("#{ending[0]} is not closed", "#{ending[0]} kapanmamış")) if i >= s.size
+      i += last.size
+      # CDATA is text: no line break may come beside it.
+      all << Bit.new(from, s[from...i].join, ending[0] == "<![CDATA[" ? nil : 0)
+      next
+    end
+    quote = nil.as(Char?)
+    square = 0
+    i += 1
+    while i < s.size
+      c = s[i]
+      if q = quote
+        quote = nil if c == q
+      elsif c == '"' || c == '\''
+        quote = c
+      elsif c == '['
+        square += 1
+      elsif c == ']'
+        square -= 1
+      elsif c == '<' && square <= 0
+        return Problem.new(from, t("this tag has no >", "bu etiketin > işareti yok"))
+      elsif c == '>' && square <= 0
+        break
+      end
+      i += 1
+    end
+    return Problem.new(from, quote ? t("a quote in this tag is not closed", "bu etikette kapanmamış tırnak var") : t("this tag has no >", "bu etiketin > işareti yok")) if i >= s.size
+    i += 1
+    tag = s[from...i].join
+    name = tag.gsub("<", "").gsub("/", " ").gsub(">", " ").split[0]? || ""
+    all << Bit.new(from, tag, tag.starts_with?("<!") || tag.ends_with?("/>") ? 0 : tag.starts_with?("</") ? -1 : 1, name)
+  end
+  all
+end
+
+def xml_problem(text : String) : Problem?
+  all = bits(text)
+  return all if all.is_a?(Problem)
+  open = [] of Bit
+  all.each do |b|
+    open << b if b.turn == 1
+    next unless b.turn == -1
+    last = open.pop?
+    return Problem.new(b.from, t("</#{b.name}> closes nothing", "</#{b.name}> açılmamış")) unless last
+    return Problem.new(b.from, t("</#{last.name}> is expected here, not </#{b.name}>", "burada </#{b.name}> değil </#{last.name}> olmalı")) unless last.name == b.name
+  end
+  (o = open.last?) ? Problem.new(o.from, t("<#{o.name}> is not closed", "<#{o.name}> kapanmamış")) : nil
+end
+
+# An element with text of its own stays as it is, blanks included, so no text of the
+# document changes.
+def pretty_xml(text : String) : String
+  all = bits(text)
+  return text if all.is_a?(Problem)
+  mixed = [] of Int32
+  open = [] of Int32
+  all.each_with_index do |b, i|
+    if b.turn == 1
+      open << i
+    elsif b.turn == -1
+      open.pop
+    elsif b.turn.nil? && !b.text.strip.empty? && !open.empty?
+      mixed << open.last unless mixed.last? == open.last
+    end
+  end
+  texts = mixed.to_set
+  depth = 0
+  # The depth of the element that stays as it is.
+  whole = nil.as(Int32?)
+  String.build do |o|
+    before = nil.as(Int32?)
+    all.each_with_index do |b, i|
+      depth -= 1 if b.turn == -1
+      if whole.nil?
+        if b.turn.nil? && b.text.strip.empty?
+          # <a> </a> may mean its blank.
+          o << b.text if before == 1 && (z = all[i + 1]?) && z.turn == -1
+          before = nil if before == 1 && (z = all[i + 1]?) && z.turn == -1
+          next
+        end
+        o << "\n" << "  " * depth if before && !(before == 1 && b.turn == -1)
+      end
+      o << b.text
+      whole = nil if whole == depth && b.turn == -1
+      whole = depth if whole.nil? && texts.includes?(i)
+      depth += 1 if b.turn == 1
+      before = b.turn
+    end
+  end
+end
+
+# What the value at a place is called there: "token" within {"token": "abc"}, in <token>abc
+# or in the header token: abc. "" when it has no name.
+pub def name_at(text : String, at : Int32) : String
+  before = text.chars.first(at).join.split('\n').last
+  language = language_of(text)
+  name = case language
+         when .json? then (p = parts(before).reversed.find { |x| x.part.name? }) ? before.chars[p.from...p.upto].join.gsub("\"", "") : ""
+         when .xml?  then before.includes?("<") ? before.split('<').last.gsub("/", "").gsub(">", " ").split[0]? || "" : ""
+         else             before.includes?(":") ? before.partition(':')[0].strip : ""
+         end
+  name.chars.map { |c| c.ascii_letter? || c.ascii_number? || c == '_' || c == '-' ? c : '_' }.join
+end
+
+# What the pieces of a line are, for its colours.
+pub def pieces(line : String, language : Language) : Array(Span)
+  case language
+  in Language::Json  then parts(line)
+  in Language::Xml   then xml_pieces(line)
+  in Language::Code  then code_pieces(line)
+  in Language::Plain then [] of Span
+  end
+end
+
+# shortcut: a tag or comment over several lines has its colours on the first one only.
+def xml_pieces(line : String) : Array(Span)
+  s = line.chars
+  all = [] of Span
+  i = 0
+  while i < s.size
+    if s[i] != '<'
+      i += 1
+      next
+    end
+    from = i
+    while i < s.size && !s[i].ascii_whitespace? && s[i] != '>'
+      i += 1
+    end
+    note = s[from, 4].join == "<!--"
+    if note
+      while i < s.size && !(s[i] == '>' && s[i - 1] == '-')
+        i += 1
+      end
+    end
+    i += 1 if i < s.size && s[i] == '>'
+    all << Span.new(from, i, note ? Part::Number : Part::Name)
+    next if note || s[i - 1] == '>'
+    while i < s.size && s[i] != '>'
+      at = i
+      if s[i] == '"' || s[i] == '\''
+        q = s[i]
+        i += 1
+        while i < s.size && s[i] != q
+          i += 1
+        end
+        i += 1 if i < s.size
+        all << Span.new(at, i, Part::Text)
+      elsif s[i].ascii_whitespace? || s[i] == '='
+        i += 1
+      else
+        while i < s.size && !"= >\"'".includes?(s[i].to_s)
+          i += 1
+        end
+        all << Span.new(at, i, Part::Word)
+        break if i == at
+      end
+    end
+    if i < s.size
+      all << Span.new(i, i + 1, Part::Name)
+      i += 1
+    end
+  end
+  all
+end
+
+WORDS = " await const curl from func function if import new null package return true using var wget None print echo "
+
+def code_pieces(line : String) : Array(Span)
+  s = line.chars
+  all = [] of Span
+  i = 0
+  while i < s.size
+    from = i
+    c = s[i]
+    if c == '"' || c == '\'' || c == '`'
+      i += 1
+      while i < s.size && s[i] != c
+        i += s[i] == '\\' ? 2 : 1
+      end
+      i = i + 1 < s.size ? i + 1 : s.size
+      all << Span.new(from, i, Part::Text)
+    elsif c.ascii_number?
+      while i < s.size && s[i].ascii_number?
+        i += 1
+      end
+      all << Span.new(from, i, Part::Number)
+    elsif c.ascii_letter? || c == '_' || c == '$'
+      i += 1
+      while i < s.size && (s[i].ascii_letter? || s[i].ascii_number? || s[i] == '_')
+        i += 1
+      end
+      if WORDS.includes?(" #{s[from...i].join} ")
+        all << Span.new(from, i, Part::Word)
+      elsif s[i]? == '('
+        all << Span.new(from, i, Part::Name)
+      end
+    else
+      i += 1
+    end
+  end
+  all
+end
+
+# The bracket at the caret, or before it, and its partner; the partner is nil when there is
+# none.
+pub def pair_at(s : Array(Char), caret : Int32) : Tuple(Int32, Int32?)?
+  at = [caret, caret - 1].find { |i| i >= 0 && i < s.size && "{}[]".includes?(s[i].to_s) }
+  return nil unless at
+  open = [] of Int32
+  i = 0
+  while i < s.size
+    c = s[i]
+    if c == '"'
+      from = i
+      i += 1
+      while i < s.size && s[i] != '"' && s[i] != '\n'
+        i += s[i] == '\\' ? 2 : 1
+      end
+      # One within a text is only a character.
+      return nil if at > from && at < i
+    elsif c == '{' || c == '['
+      open << i
+    elsif c == '}' || c == ']'
+      o = open.pop?
+      if i == at || o == at
+        return {at, nil} unless o && s[o] == (c == '}' ? '{' : '[')
+        return {at, i == at ? o : i}
+      end
+    end
+    i += 1
+  end
+  {at, nil}
+end

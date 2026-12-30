@@ -1,0 +1,1634 @@
+# The window: the folders and what was sent on the left; beside them one request with its
+# answer, a folder, or the watched requests with how their checks go.
+
+module app/screen
+
+import std/file::{File}
+import std/json::{JSON}
+import std/list::{List}
+import std/math::{Math}
+import std/set
+import std/text
+import github.com/tuntii/kilim
+import github.com/tuntii/kilim/kilim/button::{Button}
+import github.com/tuntii/kilim/kilim/dropdown::{Dropdown}
+import github.com/tuntii/kilim/kilim/face::{Face}
+import github.com/tuntii/kilim/kilim/label::{Label}
+import github.com/tuntii/kilim/kilim/menu::{MenuItem}
+import github.com/tuntii/kilim/kilim/text_area::{TextArea}
+import github.com/tuntii/kilim/kilim/tabs::{Tabs}
+import github.com/tuntii/kilim/kilim/textbox::{Textbox}
+import github.com/tuntii/kilim/kilim/ui::{Ui}
+import github.com/tuntii/kilim/kilim/widget::{Widget, Context}
+import app/about::{VERSION, SITE, REPO, IYI, KILIM, WINLOOK}
+import app/build::{prepare, Refused, path_names, with_field, field_text, ours?}
+import app/code_panel::{CodePanel}
+import app/commands::{commands, path_of, Command, Step, StepKind}
+import app/curl::{curl}
+import app/field_form::{FieldForm}
+import app/folder_page::{FolderPage}
+import app/github_button::{GithubButton}
+import app/json_area::{JsonArea}
+import app/help_page::{HelpPage, Topic}
+import app/lang::{t}
+import app/origin::{full_url, origin}
+import app/request::{Ask, Answer}
+import app/request_list::{RequestList, Tree, Line}
+import app/rows::{PairRows, RuleRows}
+import app/rules::{judge, good?}
+import app/markup::{language_of, laid_out, problem_in, place_of, name_at, Language}
+import app/middle::{middle}
+import app/open_tabs::{OpenTabs, Tab, PageButton, FlatTabs}
+import app/model::{Folder, Route, Field}
+import app/openapi::{folder_from, merge, description?, links_in}
+import app/run_code::{Job}
+import app/settings::{Settings}
+import app/settings_page::{SettingsPage}
+import app/store::{Store}
+import app/tokens::{tokens_in, at_path}
+import app/vars::{with_value, value_of}
+import github.com/hakansen/kilim-winlook/ui/button::{button, ButtonVariant}
+import github.com/hakansen/kilim-winlook/ui/dialog::{dialog}
+import github.com/hakansen/kilim-winlook/ui/icon::{icon_button, search_box, SearchBox, INFO}
+
+METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+# Seconds between two rounds of checks; the first is never.
+EVERY = [0, 30, 60, 300, 900]
+# How many requests the list on the left keeps.
+KEPT = 50
+# A folder with more requests than this starts with its headings closed.
+MANY = 30
+# Segoe MDL2 Assets: NewFolder, Add, Settings, Help.
+NEW_FOLDER = 0xE8F4
+ADD = 0xE710
+GEAR = 0xE713
+HELP = 0xE897
+# Where servers keep their API description, for an address that is none itself.
+PLACES = ["/openapi.json", "/swagger/v1/swagger.json", "/v3/api-docs", "/swagger.json", "/openapi.yaml", "/swagger-initializer.js", "/swagger/index.html"]
+
+pub enum Errand
+  Ask
+  # One of the watched requests, beside whatever else goes on.
+  Check
+  # An API description.
+  Read
+  # A sample of the code panel, run on this computer.
+  Code
+end
+
+# Something on its way out. With `pause` nothing is sent, only waited.
+pub struct Sent
+  getter id : Int32
+  getter ask : Ask
+  getter errand : Errand
+  getter pause : Int32
+  getter job : Job?
+
+  def initialize(@id : Int32, @ask : Ask, @errand : Errand = Errand::Ask, @pause : Int32 = 0, @job : Job? = nil)
+  end
+end
+
+pub struct News
+  getter sent : Sent
+  getter answer : Answer
+
+  def initialize(@sent : Sent, @answer : Answer)
+  end
+end
+
+struct Turn
+  getter id : Int32
+  getter folder : Int32
+  # As it was then.
+  getter route : Route
+  getter ask : Ask
+  getter answer : Answer
+
+  def initialize(@id : Int32, @folder : Int32, @route : Route, @ask : Ask, @answer : Answer)
+  end
+end
+
+# A request in a tab.
+class Open
+  property folder : Folder?
+  property route : Route
+  # The one of the sent requests it was brought back from.
+  getter from : Int32
+  property edited : Bool = false
+  # Its last answer.
+  property turn : Turn? = nil
+
+  def initialize(@folder : Folder?, @route : Route, @from : Int32 = 0)
+  end
+
+  # Nothing would be lost with it.
+  def spare? : Bool
+    return false if @route.id != 0
+    !@edited || (["", "{{base}}/"].includes?(@route.url.strip) && @route.body.strip.empty?)
+  end
+end
+
+# A command under way.
+class Run
+  getter folder : Folder
+  getter command : Command
+  property at : Int32 = 0
+  property last : String = ""
+  getter log : Array(String) = [] of String
+
+  def initialize(@folder : Folder, @command : Command)
+  end
+end
+
+# A line of the tree that is neither a folder nor a request.
+struct Mark
+  getter folder : Int32
+  getter tag : String
+  getter command : String
+
+  def initialize(@folder : Int32, @tag : String, @command : String)
+  end
+end
+
+pub enum Page
+  Request
+  Folder
+  Checks
+  Settings
+  Help
+end
+
+pub class Screen
+  # Set once the window exists; dialogs need it.
+  property ui : Context? = nil
+  property on_pick_file : (-> Nil)? = nil
+  getter method : Dropdown
+  getter url : Textbox
+  getter target : Label
+  getter form : FieldForm
+  getter headers : PairRows
+  getter body : JsonArea
+  # What is wrong with the body, and with the answer; a click goes there.
+  getter body_flaw : Button
+  getter answer_flaw : Button
+  getter tidy : Button
+  getter rules : RuleRows
+  getter send : Button
+  getter status : Label
+  getter verdict : Label
+  getter answer : JsonArea
+  getter answer_headers : JsonArea
+  getter judged : TextArea
+  getter search : SearchBox
+  getter filter : SearchBox
+  getter tree : Tree = Tree.new
+  getter past : RequestList = RequestList.new(false)
+  getter watched : RequestList = RequestList.new(true)
+  getter every : Dropdown
+  getter summary : Label
+  getter check_button : Button
+  getter counts : Label
+  # What just happened, in place of the counts for some seconds; a click closes it.
+  getter said : Button
+  getter said_action : Button
+  @said_for : Int32 = 0
+  @said_back : (-> Nil)? = nil
+  getter page : FolderPage
+  getter choices : SettingsPage
+  getter guide : HelpPage = HelpPage.new
+  getter route : Route
+  getter tabs : OpenTabs = OpenTabs.new
+  getter open : Array(Open) = [] of Open
+  getter at : Int32 = 0
+  # The request on screen, and what stands there while none is open.
+  @editor : Widget? = nil
+  getter nothing : Widget? = nil
+  @tab_request : PageButton
+  @tab_folder : PageButton
+  @tab_checks : PageButton
+  @save : Button
+  # Assigns what is selected in the answer.
+  getter assign : Button
+  getter code_button : Button
+  getter panel : CodePanel
+  @work : Widget? = nil
+  @pages : Array(Widget) = [] of Widget
+  getter asking : Tabs? = nil
+  # Whose variables the request on screen uses.
+  @folder : Folder? = nil
+  # The one the folder page is for.
+  @seen : Folder? = nil
+  # Newest first.
+  getter turns : Array(Turn) = [] of Turn
+  @sent : Sent? = nil
+  @sent_route : Route? = nil
+  @sent_folder : Folder? = nil
+  @run : Run? = nil
+  # Addresses still to try for an API description, and the folder it is for.
+  @places : Array(String) = [] of String
+  @read_into : Folder? = nil
+  @tried : Array(String) = [] of String
+  getter count : Int32 = 0
+  getter waiting : Int32 = 0
+  getter checked_at : Int64 = 0_i64
+  @dirty : Bool = false
+  @marks : Array(Mark) = [] of Mark
+  @mark_ids : Hash(String, Int32) = {} of String => Int32
+  # Headings the user has turned over.
+  @flipped : Set(String) = Set(String).new
+
+  # `on_send` gets the request, `on_cancel` its number, `on_round` the watched ones to check;
+  # answers come back through `hear`.
+  def initialize(@store : Store, @on_send : Sent -> Nil, @on_cancel : Int32 -> Nil, @on_round : List(Sent) -> Nil, settings : Settings = Settings.new)
+    @choices = SettingsPage.new(settings)
+    file = File.read?("C:/Windows/Fonts/consola.ttf")
+    mono = file.is_a?(String) ? Face.new(file) : nil
+    @route = blank
+    @method = Kilim.dropdown(METHODS, sizing: Kilim.fixed(96_f32))
+    @method.spoken_name = t("Method", "Yöntem")
+    # Only taken when the field is made, and by then there is no screen to submit yet.
+    enter = nil.as((-> Nil)?)
+    written = nil.as((String -> Nil)?)
+    @url = Kilim.textbox("https://api.example.com/users", on_change: ->(s : String) { (f = written) ? f.call(s) : nil }, on_submit: ->(s : String) { (f = enter) ? f.call : nil })
+    @url.spoken_name = t("Address", "Adres")
+    @target = Kilim.label("", muted: true)
+    changed = nil.as((Field -> Nil)?)
+    @form = FieldForm.new(->(f : Field) { (c = changed) ? c.call(f) : nil })
+    headed = nil.as((String -> Nil)?)
+    ruled = nil.as((String -> Nil)?)
+    @headers = PairRows.new(':', t("Sent with this request. Those of the folder's sign-in are added to them.", "Bu istekle gönderilir. Klasörün kimlik bilgisi bunlara eklenir."), t("+ Add a header", "+ Başlık ekle"), "Accept", "application/json", ->(s : String) { (f = headed) ? f.call(s) : nil })
+    font = Kilim.text_area(face: mono).font
+    @body = JsonArea.new("{ }")
+    @body.font = font
+    @body.indent = "  "
+    @body.sizing = Kilim.fill
+    @body_flaw = button("", ButtonVariant::Ghost, small: true) { nil }
+    @answer_flaw = button("", ButtonVariant::Ghost, small: true) { nil }
+    [@body_flaw, @answer_flaw].each { |b| b.add_class("flaw") }
+    @tidy = button(t("Beautify", "Biçimlendir"), ButtonVariant::Outline, small: true) { nil }
+    @body.spoken_name = t("Request body", "İstek gövdesi")
+    @rules = RuleRows.new(t("The answer is good when all of these hold. Without any, a status below 400 is good.", "Bunların hepsi tutarsa yanıt iyi sayılır. Hiç yoksa 400'den küçük durum kodu iyidir."), t("+ Add a rule", "+ Kural ekle"), ->(s : String) { (f = ruled) ? f.call(s) : nil })
+    @status = Kilim.label("", muted: true)
+    @status.sizing = Kilim.fill
+    @verdict = Kilim.label("", muted: true)
+    @answer = JsonArea.new
+    @answer.read_only = true
+    @answer.font = font
+    @answer.sizing = Kilim.fill
+    @answer.spoken_name = t("Response", "Yanıt")
+    @answer_headers = JsonArea.new
+    @answer_headers.read_only = true
+    @answer_headers.font = font
+    @answer_headers.sizing = Kilim.fill
+    @answer_headers.spoken_name = t("Response headers", "Yanıt başlıkları")
+    @judged = Kilim.text_area(read_only: true, face: mono)
+    @judged.spoken_name = t("How the rules went", "Kuralların sonucu")
+    @search = search_box(t("Find in response", "Yanıtta ara"))
+    @search.sizing = Kilim.fixed(160)
+    @filter = search_box(t("Find a request", "İstek ara"))
+    @filter.sizing = Kilim.fill
+    @tree.empty_text = t("Open an API or add a request", "Bir API aç ya da istek ekle")
+    @past.empty_text = t("Nothing sent yet", "Henüz istek yok")
+    @watched.empty_text = t("Nothing is watched. Open a saved request and press Watch.", "Yoklanan istek yok. Kayıtlı bir isteği açıp Yokla'ya bas.")
+    @every = Kilim.dropdown([t("Only when asked", "Yalnızca isteyince"), t("Every 30 seconds", "30 saniyede bir"), t("Every minute", "Dakikada bir"), t("Every 5 minutes", "5 dakikada bir"), t("Every 15 minutes", "15 dakikada bir")], sizing: Kilim.fixed(170_f32))
+    @every.spoken_name = t("How often to check", "Yoklama aralığı")
+    @summary = Kilim.label("", muted: true)
+    @counts = Kilim.label("", muted: true)
+    @said = button("", ButtonVariant::Ghost) { nil }
+    @said_action = button("", ButtonVariant::Ghost) { nil }
+    @said.add_class("said")
+    @said_action.add_class("link")
+    [@said, @said_action].each { |b| b.visible = false }
+    @page = FolderPage.new(mono)
+    @check_button = button(t("Check now", "Şimdi yokla"), ButtonVariant::Primary) { nil }
+    @send = button(t("Send", "Gönder"), ButtonVariant::Primary) { nil }
+    @save = button(t("Save", "Kaydet"), ButtonVariant::Outline) { nil }
+    @assign = button(t("Set variable", "Değişkene ata"), ButtonVariant::Outline) { nil }
+    @assign.visible = false
+    @code_button = button("</>", ButtonVariant::Outline) { nil }
+    @code_button.spoken_name = t("Code of this request", "Bu isteğin kodu")
+    @panel = CodePanel.new(font)
+    @panel.root.visible = false
+    @tab_request = PageButton.new(t("Requests", "İstekler"))
+    @tab_folder = PageButton.new(t("Folder", "Klasör"))
+    @tab_checks = PageButton.new("")
+    # Every field has to be there before a block may use this object.
+    enter = -> { submit }
+    changed = ->(f : Field) { field_changed(f) }
+    @send.on_click = -> { @sent ? cancel : submit }
+    @save.on_click = -> { save }
+    @said.on_click = -> { unsay }
+    @said_action.on_click = -> { act_on_said }
+    @assign.on_click = -> { ask_for_name }
+    @answer.on_select = ->(some : Bool) { selected; nil }
+    @answer_headers.on_select = ->(some : Bool) { selected; nil }
+    @answer.menu = Kilim.menu { answer_menu(@answer) }
+    @answer_headers.menu = Kilim.menu { answer_menu(@answer_headers) }
+    @tidy.on_click = -> { beautify }
+    @body_flaw.on_click = -> { to_flaw(@body) }
+    @answer_flaw.on_click = -> { to_flaw(@answer) }
+    @code_button.on_click = -> { show_code(!@panel.root.visible) }
+    @panel.on_close = -> { show_code(false) }
+    @panel.run.on_click = -> { @sent ? cancel : run_sample }
+    @panel.copy.on_click = -> { copy_text(@panel.code.text, t("Copied", "Kopyalandı")) }
+    @check_button.on_click = -> { check_all }
+    @tab_request.on_click = -> { look(Page::Request) }
+    @tab_folder.on_click = -> { (f = @seen) ? open_folder(f) : nil }
+    @tab_checks.on_click = -> { look(Page::Checks) }
+    @method.on_change = ->(i : Int32) { @route.method = METHODS[i]; touch; nil }
+    written = ->(s : String) { url_changed(s); nil }
+    headed = ->(s : String) { @route.headers = s; touch; nil }
+    @body.on_change = ->(s : String) { @route.body = s; check_body; touch; nil }
+    ruled = ->(s : String) { @route.rules = s; touch; nil }
+    @search.on_change = ->(s : String) { @answer.find(s) unless s.empty?; nil }
+    @filter.on_change = ->(s : String) { grow; nil }
+    @tabs.on_pick = ->(i : Int32) { pick_tab(i) }
+    @tabs.on_close = ->(i : Int32) { close_tab(i) }
+    @tabs.on_new = -> { fresh(@folder) }
+    @tabs.menu = Kilim.menu { tabs_menu }
+    @tree.on_open = ->(id : Int32) { tree_open(id) }
+    @tree.on_toggle = ->(id : Int32) { tree_toggle(id) }
+    @tree.on_move = ->(id : Int32, to : Int32) { move_folder(id, to) }
+    @tree.menu = Kilim.menu { tree_menu }
+    @past.on_open = ->(id : Int32) { bring_back(id) }
+    @past.menu = Kilim.menu { past_menu }
+    @watched.on_open = ->(id : Int32) { open_route(id) }
+    @watched.menu = Kilim.menu { watched_menu }
+    @page.on_change = -> { touch; grow; name_folder; nil }
+    @page.cards.on_run = ->(name : String) { run_named(name) }
+    # Not a list of them: each kind of rows is a type of its own.
+    @page.vars.on_focus = ->(w : Widget) { focus(w) }
+    @headers.on_focus = ->(w : Widget) { focus(w) }
+    @rules.on_focus = ->(w : Widget) { focus(w) }
+    @page.again.on_click = -> { read_again }
+    show_route(nil, @route)
+    refresh
+  end
+
+  def blank : Route
+    Route.new("", "", "GET", "", "Accept: */*\nUser-Agent: yokla")
+  end
+
+  pub def root : Widget
+    body = Kilim.column([middle([@tidy, @body_flaw] of Widget), @body] of Widget, spacing: 6, sizing: Kilim.fill, style: "padding 6 0 0 0")
+    asking = FlatTabs.new([t("Fields", "Alanlar"), t("Body", "Gövde"), t("Headers", "Başlıklar"), t("Rules", "Kurallar")], [Kilim.scroll(@form.column), body, Kilim.scroll(@headers.column), Kilim.scroll(@rules.column)] of Widget, on_change: ->(i : Int32) { fields_from_body if i == 0; nil })
+    @asking = asking
+    @target.sizing = Kilim.fill
+    @tabs.sizing = Kilim.fit
+    above = Kilim.column([
+      Kilim.row([@method, @url, @send, @save] of Widget, spacing: 6),
+      Kilim.row([@target] of Widget, style: "padding 0 0 0 2"),
+      asking,
+    ] of Widget, spacing: 8, sizing: Kilim.fill)
+    below = Kilim.column([
+      middle([@status, @verdict, @assign, @search, @code_button] of Widget),
+      FlatTabs.new([t("Response", "Yanıt"), t("Response headers", "Yanıt başlıkları"), t("Rule results", "Kural sonuçları")], [Kilim.column([@answer_flaw, @answer] of Widget, spacing: 4, sizing: Kilim.fill), @answer_headers, @judged] of Widget),
+    ] of Widget, spacing: 8, sizing: Kilim.fill)
+    editor = Kilim.column([above, below] of Widget, spacing: 8, sizing: Kilim.fill)
+    nothing = none_open
+    nothing.visible = false
+    @editor = editor
+    @nothing = nothing
+    request = Kilim.column([@tabs, editor, nothing] of Widget, spacing: 8, sizing: Kilim.fill, style: "padding 0 10 10 10")
+    checks = Kilim.column([
+      Kilim.row([@check_button, @every, Kilim.row(sizing: Kilim.fill), @summary] of Widget, spacing: 8, style: "padding 0 10 0 10"),
+      Kilim.scroll(@watched),
+      Kilim.row([Kilim.label(t("Only GET, HEAD and OPTIONS requests are checked, while this window is open.", "Yalnızca GET, HEAD ve OPTIONS istekleri, bu pencere açıkken yoklanır."), muted: true)] of Widget, style: "padding 0 10 8 10"),
+    ] of Widget, spacing: 8, sizing: Kilim.fill)
+    @pages = [request, @page.root, checks, @choices.root, @guide.root] of Widget
+    look(Page::Request)
+    top = Kilim.row([@tab_request, @tab_folder, @tab_checks, Kilim.row(sizing: Kilim.fill), icon_button(GEAR, t("Settings", "Ayarlar")) { look(Page::Settings) }, icon_button(HELP, t("Help", "Yardım")) { help }, icon_button(INFO, t("About", "Hakkında")) { about }] of Widget, spacing: 4, style: "padding 8 10 4 10")
+    work = Kilim.column([top, request, @pages[1], checks, @choices.root, @guide.root] of Widget, sizing: Kilim.fill, style: "gap 4")
+    @work = work
+    @panel.root.sizing = Kilim.fixed(400_f32)
+    right = Kilim.row([work, @panel.root] of Widget, sizing: Kilim.fill, style: "gap 0")
+    tools = Kilim.row([
+      button(t("Open API", "API aç"), ButtonVariant::Primary) { ask_for_api },
+      Kilim.row(sizing: Kilim.fill),
+      icon_button(NEW_FOLDER, t("New folder", "Yeni klasör")) { new_folder },
+      icon_button(ADD, t("New request", "Yeni istek")) { fresh },
+    ] of Widget, spacing: 4, style: "padding 8 8 4 8")
+    apis = Kilim.column([Kilim.row([@filter] of Widget, style: "padding 6 8 6 8"), Kilim.scroll(@tree)] of Widget, sizing: Kilim.fill, style: "gap 0")
+    left = Kilim.column([tools, FlatTabs.new([t("Folders", "Klasörler"), t("Sent", "Gönderilenler")], [apis, Kilim.scroll(@past)] of Widget)] of Widget, sizing: Kilim.fill, style: "gap 0")
+    bar = [@counts, @said, @said_action, Kilim.row(sizing: Kilim.fill)] of Widget
+    bar << Kilim.label(t("Version #{VERSION}", "Sürüm #{VERSION}"), muted: true)
+    bar << link(t("Developer", "Geliştirici"), SITE)
+    bar << GithubButton.new("GitHub: #{REPO}", -> { browse(REPO) })
+    Kilim.column([
+      Kilim.split(left, right, at: 300_f32, min_first: 200_f32, min_second: 560_f32),
+      Kilim.row(bar, classes: "status-bar", style: "gap 2"),
+    ] of Widget, sizing: Kilim.fill, style: "gap 0")
+  end
+
+  def none_open : Widget
+    title = Kilim.label(t("No request is open", "Açık istek yok"))
+    title.add_class("place")
+    text = Kilim.label(t("Pick a request on the left, or start a new one. \"Open API\" reads an OpenAPI or Swagger description and lists its requests in a folder.", "Soldan bir istek seç ya da yenisini başlat. \"API aç\" düğmesi OpenAPI ve Swagger tanımlarını okuyup isteklerini bir klasörde listeler."), muted: true)
+    text.wrap = true
+    keys = [{"Ctrl+N", t("New request", "Yeni istek")}, {"Ctrl+O", t("Open API", "API aç")}, {"Ctrl+P", t("Find a request", "İstek ara")}, {"Ctrl+Enter", t("Send", "Gönder")}, {"Ctrl+W", t("Close the tab", "Sekmeyi kapat")}].map do |key, what|
+      k = Kilim.label(key)
+      k.sizing = Kilim.fixed(90_f32)
+      Kilim.row([k, Kilim.label(what, muted: true)] of Widget).as(Widget)
+    end
+    middle_part = Kilim.column([
+      Kilim.column(sizing: Kilim.fill),
+      title,
+      text,
+      Kilim.row([button(t("New request", "Yeni istek"), ButtonVariant::Primary) { fresh }, button(t("Open API", "API aç"), ButtonVariant::Outline) { ask_for_api }] of Widget, spacing: 6),
+      Kilim.column(keys, spacing: 4, style: "padding 10 0 0 0"),
+      Kilim.column(sizing: Kilim.fill),
+    ] of Widget, spacing: 10, sizing: Kilim.fixed(400_f32))
+    Kilim.row([Kilim.row(sizing: Kilim.fill), middle_part, Kilim.row(sizing: Kilim.fill)] of Widget, sizing: Kilim.fill)
+  end
+
+  pub def to_address : Nil
+    @open.empty? ? fresh : focus(@url)
+  end
+
+  pub def to_search : Nil
+    focus(@search) unless @open.empty?
+  end
+
+  pub def look(page : Page) : Nil
+    @pages.each_with_index { |p, i| p.visible = i == page.value }
+    show_code(false) unless page.request?
+    [@tab_request, @tab_folder, @tab_checks].each_with_index { |b, i| i == page.value ? b.add_class("on") : b.remove_class("on") }
+  end
+
+  # On the subject of the page it is asked from.
+  pub def help : Nil
+    if @pages[Page::Checks.value].visible
+      @guide.tabs.selected = Topic::Checks.value
+    elsif @pages[Page::Folder.value].visible
+      @guide.tabs.selected = Topic::Folders.value
+    elsif @pages[Page::Request.value].visible
+      @guide.tabs.selected = Topic::Start.value
+    end
+    look(Page::Help)
+  end
+
+  # Goes on where another one was, as after a change of the language.
+  pub def take_over(from : Screen) : Nil
+    from.cancel
+    @open = from.open
+    @at = from.at
+    @turns = from.turns
+    @count = from.count
+    @waiting = from.waiting
+    @checked_at = from.checked_at
+    @every.selected = from.every.selected
+    show_open
+    refresh
+  end
+
+  # What the program was started with.
+  pub def write_address(address : String) : Nil
+    @url.text = address
+    url_changed(address)
+  end
+
+  # Something changed that is to be kept, and may change the request.
+  def touch : Nil
+    @dirty = true
+    if now = @open[@at]?
+      now.edited = true
+    end
+    tell_target
+  end
+
+  pub def write : Nil
+    return unless @dirty
+    @dirty = false
+    toast(t("Could not be written to the disk", "Diske yazılamadı"), true) unless @store.write
+  end
+
+  def tell_target : Nil
+    show_tabs
+    a = @route.url.strip.empty? ? nil : prepare(@folder, @route)
+    @target.text = case a
+                   when Ask     then "→ #{full_url(a.url)}"
+                   when Refused then a.why
+                   else              t("Write an address, or open an API on the left.", "Bir adres yaz ya da soldan bir API aç.")
+                   end
+    return unless @panel.root.visible
+    @panel.show(a.is_a?(Ask) ? a : a.is_a?(Refused) ? a.why : t("The address is empty.", "Adres boş."))
+  end
+
+  # -- the code panel --
+
+  pub def show_code(on : Bool) : Nil
+    @panel.root.visible = on
+    @code_button.visible = !on
+    @search.sizing = Kilim.fixed(on ? 100_f32 : 160_f32)
+    fit_panel
+    tell_target if on
+  end
+
+  # In a narrow window the code stands in place of the request, not beside it.
+  def fit_panel : Nil
+    return unless (w = @work) && (ui = @ui)
+    room = w.visible ? w.bounds.w + (@panel.root.visible ? @panel.root.bounds.w : 0_f32) : @panel.root.bounds.w
+    alone = @panel.root.visible && room > 0 && room < 800
+    return if w.visible != alone
+    w.visible = !alone
+    @panel.root.sizing = alone ? Kilim.fill : Kilim.fixed(400_f32)
+  end
+
+  pub def run_sample : Nil
+    return unless j = @panel.job
+    launch(Sent.new(next_id, Ask.new("", "", "", ""), Errand::Code, job: j))
+    @panel.tell(t("Running…", "Çalışıyor…"))
+  end
+
+  # -- the body and the answer as text --
+
+  pub def check_body : Nil
+    text = @body.text
+    @body.language = language_of(text)
+    tell_flaw(@body, @body_flaw, text)
+    @tidy.disabled = @body.language.plain? || !@body.flaw.nil?
+  end
+
+  def tell_flaw(area : JsonArea, b : Button, text : String) : Nil
+    # shortcut: a larger text is not checked, as this is done at each key.
+    p = text.bytesize < 1_000_000 ? problem_in(text) : nil
+    area.flaw = p ? p.at : nil
+    b.text = p ? "#{place_of(text, p.at)}  #{p.why}" : ""
+    b.visible = !p.nil?
+  end
+
+  def to_flaw(area : JsonArea) : Nil
+    return unless at = area.flaw
+    focus(area)
+    area.caret = at
+  end
+
+  pub def beautify : Nil
+    text = laid_out(@body.text)
+    return if text == @body.text
+    @body.text = text
+    @route.body = text
+    check_body
+    touch
+  end
+
+  # -- a variable from the answer --
+
+  def selected : Nil
+    @assign.visible = !chosen_area.nil?
+  end
+
+  def chosen_area : JsonArea?
+    [@answer, @answer_headers].find { |a| !a.edit.selection.nil? && a.bounds.w > 0 }
+  end
+
+  def answer_menu(area : JsonArea) : Array(MenuItem)
+    none = [] of MenuItem
+    return none unless ui = @ui
+    some = !area.edit.selection.nil?
+    rows = [
+      Kilim.menu_item(t("Set a variable to this…", "Değişkene ata…"), -> { ask_name_for(area) }, "Ctrl+D"),
+      Kilim.menu_item(t("Copy", "Kopyala"), -> { area.copy(ui) }, "Ctrl+C"),
+    ]
+    rows.each { |r| r.disabled = !some }
+    rows << Kilim.menu_separator
+    rows << Kilim.menu_item(t("Select all", "Tümünü seç"), -> { area.select_all }, "Ctrl+A")
+    rows
+  end
+
+  pub def ask_for_name : Nil
+    if a = chosen_area
+      ask_name_for(a)
+    else
+      toast(t("Select a value in the answer first", "Önce yanıtta bir değer seç"), false)
+    end
+  end
+
+  def ask_name_for(area : JsonArea) : Nil
+    return unless (ui = @ui) && (s = area.edit.selection)
+    # A variable is one line.
+    value = area.selected_text.split('\n').map { |l| l.strip }.join
+    if area.language.json? && !value.starts_with?("{") && !value.starts_with?("[")
+      # A text without its quotes and escapes, however much of them was selected.
+      value = value.rstrip(',')
+      value = value.chars[1..].join if value.starts_with?("\"")
+      value = value.chars[0...-1].join if value.ends_with?("\"") && !value.ends_with?("\\\"")
+      value = at_path("[\"#{value}\"]", "$[0]") || value
+    end
+    go = nil.as((String -> Nil)?)
+    name = Kilim.textbox("token", on_submit: ->(x : String) { (f = go) ? f.call(x) : nil })
+    name.text = name_at(area.text, s[0])
+    name.spoken_name = t("Name of the variable", "Değişkenin adı")
+    go = ->(x : String) do
+      ui.close_modal if assign_to(x, value)
+      nil
+    end
+    d = dialog(ui, t("Set a variable", "Değişkene ata"), [name] of Widget, description: t("#{cut(value)} goes into this variable. One of the same name gets the new value.", "#{cut(value)} bu değişkene yazılır. Aynı adda bir değişken varsa değeri değişir."), action: t("Set", "Ata"), cancel: t("Cancel", "Vazgeç"), width: 380_f32) { false }
+    d.action.on_click = -> { (f = go) ? f.call(name.text) : nil }
+    ui.focus(name)
+  end
+
+  # False when that is no name.
+  pub def assign_to(name : String, value : String) : Bool
+    n = name.strip
+    return false if n.empty? || n.starts_with?("#") || n.chars.any? { |c| "={}\n ".includes?(c.to_s) }
+    f = @folder || @store.own
+    f.vars = with_value(f.vars, n, value)
+    show_folder_of(f)
+    touch
+    refresh
+    toast(t("Write {{#{n}}} where you need it", "Gereken yere {{#{n}}} yaz"), false)
+    true
+  end
+
+  # -- the open requests --
+
+  # In its tab if it has one, else in a new one or in place of one nobody wrote in.
+  def show_route(folder : Folder?, r : Route, from : Int32 = 0) : Nil
+    if i = @open.index { |x| same?(x.route, r) }
+      @open[i].folder = folder
+      @open[i].route = r
+      @at = i
+    elsif (now = @open[@at]?) && now.spare?
+      @open[@at] = Open.new(folder, r, from)
+    else
+      @open << Open.new(folder, r, from)
+      @at = @open.size - 1
+    end
+    show_open
+  end
+
+  def same?(a : Route, b : Route) : Bool
+    a == b || (a.id != 0 && a.id == b.id)
+  end
+
+  def show_open : Nil
+    now = @open[@at]?
+    (e = @editor) ? e.visible = !now.nil? : nil
+    (e = @nothing) ? e.visible = now.nil? : nil
+    return show_nothing unless now
+    @folder = now.folder
+    @seen = now.folder
+    r = now.route
+    @route = r
+    @method.selected = METHODS.index(r.method) || 0
+    @url.text = r.url
+    @headers.text = r.headers
+    @body.text = r.body
+    check_body
+    @rules.text = r.rules
+    fields_from_body
+    # What the code of another request wrote.
+    @panel.choose if @panel.root.visible && @sent.nil?
+    tell_target
+    if f = now.folder
+      @page.show(f)
+    end
+    name_folder
+    name_save
+    @tree.choose(r.id)
+    turn = now.turn || (r.id == 0 ? nil : @turns.find { |x| x.route.id == r.id })
+    turn ? present(turn.ask, turn.answer) : present_none
+  end
+
+  def show_nothing : Nil
+    @folder = nil
+    @seen = nil if (f = @seen) && @store.folder(f.id).nil?
+    @route = blank
+    @url.text = ""
+    @body.text = ""
+    show_code(false)
+    tell_target
+    name_folder
+    name_save
+    @tree.choose(0)
+    present_none
+  end
+
+  pub def pick_tab(i : Int32) : Nil
+    return unless @open[i]?
+    @at = i
+    show_open
+    look(Page::Request)
+  end
+
+  pub def close_tab(i : Int32 = @at) : Nil
+    return unless gone = @open[i]?
+    @open.delete_at(i)
+    if i == @at
+      @at = Math.max(@open.size - 1, 0) if @at >= @open.size
+      show_open
+    else
+      @at -= 1 if i < @at
+      show_tabs
+    end
+    return if gone.route.id != 0 || gone.spare?
+    toast(t("Closed without saving: #{short(gone.route)}", "Kaydedilmeden kapatıldı: #{short(gone.route)}"), false, t("Undo", "Geri al"), -> do
+      show_route(gone.folder, gone.route)
+      @open[@at] = gone
+      show_open
+      look(Page::Request)
+      nil
+    end)
+  end
+
+  def close_others(i : Int32) : Nil
+    return unless kept = @open[i]?
+    # What was not saved stays.
+    @open = @open.select { |x| x == kept || (x.route.id == 0 && !x.spare?) }
+    @at = @open.index { |x| x == kept } || 0
+    show_open
+    look(Page::Request)
+  end
+
+  # After folders or requests went, or were read again as other objects.
+  def settle : Nil
+    now = @open[@at]?
+    kept = [] of Open
+    @open.each do |x|
+      if x.route.id == 0
+        x.folder = nil if (f = x.folder) && @store.folder(f.id).nil?
+        kept << x
+      elsif found = @store.route(x.route.id)
+        x.folder = found[0]
+        x.route = found[1]
+        kept << x
+      end
+    end
+    @open = kept
+    @at = @open.index { |x| x == now } || Math.max(Math.min(@at, @open.size - 1), 0)
+    show_open
+  end
+
+  def show_tabs : Nil
+    @tabs.fill(@open.map { |x| Tab.new(x.route.method, short(x.route)) }, @at)
+  end
+
+  # The address without its server when that is a variable.
+  def short(r : Route) : String
+    u = r.url.strip
+    return t("New request", "Yeni istek") if u.empty?
+    u.starts_with?("{{") ? path_of(u) : bare(u)
+  end
+
+  def tabs_menu : Array(MenuItem)
+    i = @tabs.pressed_at
+    [
+      Kilim.menu_item(t("Close", "Kapat"), -> { close_tab(i) }, "Ctrl+W"),
+      Kilim.menu_item(t("Close the others", "Diğerlerini kapat"), -> { close_others(i) }),
+    ]
+  end
+
+  # Whether the request on screen is the one that waits for its answer.
+  def waits_here? : Bool
+    return false unless s = @sent
+    s.errand.read? || (s.errand.ask? && s.pause == 0 && ((r = @sent_route) ? same?(r, @route) : false))
+  end
+
+  pub def name_folder : Nil
+    f = @seen
+    @tab_folder.text = f ? t("Folder: #{cut(f.name)}", "Klasör: #{cut(f.name)}") : t("Folder", "Klasör")
+    @tab_folder.disabled = f.nil?
+  end
+
+  # shortcut: names are cut by their count of letters, as a button does not cut its own.
+  def cut(s : String) : String
+    s.size > 24 ? "#{s.chars.first(23).join}…" : s
+  end
+
+  def name_save : Nil
+    kept = @route.id != 0
+    @save.text = !kept ? t("Save", "Kaydet") : @route.watched ? t("Do not watch", "Yoklama") : t("Watch", "Yokla")
+    @save.disabled = kept && !@route.safe?
+  end
+
+  def fields_from_body : Nil
+    @route.fields.each { |f| f.value = field_text(@route.body, f.name) || "" if f.place == "body" }
+    @form.fill(@route.fields)
+  end
+
+  def field_changed(f : Field) : Nil
+    if f.place == "body"
+      if b = with_field(@route.body, f)
+        @route.body = b
+        @body.text = b
+        check_body
+      else
+        tell(t("The body is no JSON object, so its fields cannot be set.", "Gövde bir JSON nesnesi değil, alanları yazılamıyor."), "bad")
+      end
+    end
+    touch
+  end
+
+  # A {name} in the address gets a field, and one that is gone from it loses its own.
+  def url_changed(s : String) : Nil
+    @route.url = s
+    names = path_names(s)
+    old = @route.fields
+    has = old.select { |f| f.place == "path" }.map { |f| f.name }
+    unless has == names
+      kept = names.map { |n| old.find { |f| f.place == "path" && f.name == n } || Field.new(n, "path", required: true) }
+      @route.fields = kept + old.reject { |f| f.place == "path" }
+      @form.fill(@route.fields)
+    end
+    touch
+  end
+
+  pub def fresh(f : Folder? = @seen) : Nil
+    show_route(f, blank)
+    if f && value_of(f.vars, "base")
+      write_address("{{base}}/")
+    end
+    look(Page::Request)
+    focus(@url)
+  end
+
+  pub def new_folder : Nil
+    ask_folder_name(t("New folder", "Yeni klasör"), t("Create", "Oluştur"), "") do |name|
+      f = Folder.new(name)
+      f.vars = "base = "
+      @store.add(f)
+      @dirty = true
+      open_folder(f)
+      @page.look_at(0)
+      refresh
+      @tree.choose(f.id)
+      nil
+    end
+  end
+
+  pub def rename_folder(f : Folder) : Nil
+    ask_folder_name(t("Rename the folder", "Klasörü yeniden adlandır"), t("Rename", "Değiştir"), f.name) do |name|
+      f.name = name
+      @dirty = true
+      @page.show(f) if f == @page.folder
+      name_folder
+      refresh
+      nil
+    end
+  end
+
+  def ask_folder_name(title : String, action : String, now : String, &done : String -> Nil) : Nil
+    return unless ui = @ui
+    go = nil.as((String -> Nil)?)
+    name = Kilim.textbox(t("My API", "API'm"), on_submit: ->(x : String) { (f = go) ? f.call(x) : nil })
+    name.text = now
+    name.spoken_name = t("Name of the folder", "Klasörün adı")
+    go = ->(x : String) do
+      unless x.strip.empty?
+        ui.close_modal
+        done.call(x.strip)
+      end
+      nil
+    end
+    d = dialog(ui, title, [name] of Widget, action: action, cancel: t("Cancel", "Vazgeç"), width: 360_f32) { false }
+    d.action.on_click = -> { (f = go) ? f.call(name.text) : nil }
+    ui.focus(name)
+    name.select_all
+  end
+
+  def move_folder(id : Int32, to : Int32) : Nil
+    @store.move(id, to)
+    @dirty = true
+    grow
+  end
+
+  pub def open_folder(f : Folder) : Nil
+    # So that a request written now belongs to it.
+    show_route(f, blank) if f != @folder && (now = @open[@at]?) && now.spare?
+    @page.show(f)
+    @seen = f
+    name_folder
+    look(Page::Folder)
+  end
+
+  pub def open_route(id : Int32) : Nil
+    return unless found = @store.route(id)
+    show_route(found[0], found[1])
+    look(Page::Request)
+  end
+
+  def present_none : Nil
+    write_answer("", "")
+    @judged.text = ""
+    @verdict.text = ""
+    waits_here? ? tell_waiting : tell("", "")
+  end
+
+  # -- the tree --
+
+  def mark(folder : Int32, tag : String, command : String) : Int32
+    @mark_ids["#{folder}/#{tag}/#{command}"] ||= begin
+      @marks << Mark.new(folder, tag, command)
+      -@marks.size
+    end
+  end
+
+  def tag_open?(f : Folder, tag : String) : Bool
+    @flipped.includes?("#{f.id}/#{tag}") != (f.routes.size <= MANY)
+  end
+
+  def grow : Nil
+    want = @filter.text.strip.downcase
+    last = {} of Int32 => Bool
+    @turns.reverse_each { |x| last[x.route.id] = good?(x.ask, x.answer) }
+    rows = [] of Line
+    @store.folders.each do |f|
+      some = want.empty? ? f.routes : f.routes.select { |r| "#{r.method} #{r.url} #{r.name} #{r.tag}".downcase.includes?(want) }
+      next if some.empty? && !want.empty?
+      open = f.open || !want.empty?
+      rows << Line.new(f.id, "", f.name, "#{f.routes.size}", nil, open: open)
+      next unless open
+      if want.empty?
+        commands(f).each { |c| rows << Line.new(mark(f.id, "", c.name), "", c.name, "", nil, depth: 1) }
+      end
+      tag = ""
+      shown = true
+      some.each do |r|
+        if r.tag != tag
+          tag = r.tag
+          shown = tag.empty? || !want.empty? || tag_open?(f, tag)
+          rows << Line.new(mark(f.id, tag, ""), "", tag, "", nil, depth: 1, open: shown) unless tag.empty?
+        end
+        rows << Line.new(r.id, r.method, r.url.starts_with?("{{") ? path_of(r.url) : bare(r.url), r.name, last[r.id]?, depth: tag.empty? ? 1 : 2) if shown
+      end
+    end
+    @tree.sortable = want.empty?
+    @tree.fill(rows)
+  end
+
+  def tree_open(id : Int32) : Nil
+    if id < 0
+      m = @marks[-id - 1]
+      return tree_toggle(id) if m.command.empty?
+      return unless f = @store.folder(m.folder)
+      open_folder(f)
+      run_named(m.command)
+    elsif f = @store.folder(id)
+      open_folder(f)
+    else
+      open_route(id)
+    end
+  end
+
+  def tree_toggle(id : Int32) : Nil
+    if id < 0
+      m = @marks[-id - 1]
+      key = "#{m.folder}/#{m.tag}"
+      @flipped.includes?(key) ? @flipped.delete(key) : @flipped.add(key)
+    elsif f = @store.folder(id)
+      f.open = !f.open
+      @dirty = true
+    end
+    grow
+  end
+
+  def tree_menu : Array(MenuItem)
+    none = [] of MenuItem
+    return none unless (l = @tree.chosen) && l.id > 0
+    if f = @store.folder(l.id)
+      rows = [
+        Kilim.menu_item(t("Variables, sign-in, commands", "Değişkenler, kimlik, komutlar"), -> { open_folder(f) }, "Enter"),
+        Kilim.menu_item(t("New request here", "Buraya yeni istek"), -> { fresh(f) }),
+      ]
+      rows << Kilim.menu_item(t("Read the API again", "API'yi yeniden oku"), -> { open_folder(f); read_again }) unless f.source.empty?
+      at = @store.folders.index { |x| x == f } || 0
+      up = Kilim.menu_item(t("Move up", "Yukarı taşı"), -> { move_folder(f.id, at - 1) })
+      down = Kilim.menu_item(t("Move down", "Aşağı taşı"), -> { move_folder(f.id, at + 2) })
+      up.disabled = at == 0
+      down.disabled = at == @store.folders.size - 1
+      rows << Kilim.menu_separator
+      rows << Kilim.menu_item(t("Rename…", "Yeniden adlandır…"), -> { rename_folder(f) })
+      rows << up
+      rows << down
+      rows << Kilim.menu_separator
+      rows << Kilim.menu_item(t("Remove", "Sil"), -> { remove_folder(f) })
+      return rows
+    end
+    return none unless found = @store.route(l.id)
+    folder, r = found
+    rows = [Kilim.menu_item(t("Open", "Aç"), -> { open_route(r.id) }, "Enter")]
+    rows << Kilim.menu_item(r.watched ? t("Do not watch", "Yoklama") : t("Watch", "Yokla"), -> { watch(r) }) if r.safe?
+    rows << Kilim.menu_item(t("Copy as cURL", "cURL olarak kopyala"), -> { copy_curl(folder, r) })
+    rows << Kilim.menu_separator
+    rows << Kilim.menu_item(t("Remove", "Sil"), -> { remove_route(folder, r) })
+    rows
+  end
+
+  pub def remove_folder(f : Folder) : Nil
+    at = @store.folders.index { |x| x == f } || 0
+    @store.remove(f.id)
+    gone(f.name) { @store.folders.insert(Math.min(at, @store.folders.size), f); nil }
+  end
+
+  pub def remove_route(f : Folder, r : Route) : Nil
+    @store.remove(r.id)
+    gone(bare(r.url)) { f.routes << r; nil }
+  end
+
+  def gone(name : String, &back : -> Nil) : Nil
+    settle
+    look(Page::Request)
+    @dirty = true
+    refresh
+    toast(t("Removed: #{name}", "Silindi: #{name}"), false, t("Undo", "Geri al"), -> do
+      back.call
+      @dirty = true
+      refresh
+      nil
+    end)
+  end
+
+  # -- reading an API --
+
+  pub def ask_for_api : Nil
+    return unless ui = @ui
+    go = nil.as((String -> Nil)?)
+    place = Kilim.textbox("http://localhost:8000", on_submit: ->(s : String) { (f = go) ? f.call(s) : nil })
+    place.spoken_name = t("Address of the API", "API'nin adresi")
+    file = button(t("Choose a file…", "Dosya seç…"), ButtonVariant::Outline) do
+      ui.close_modal
+      if f = @on_pick_file
+        f.call
+      end
+    end
+    go = ->(s : String) do
+      ui.close_modal if !s.strip.empty? && read_from(s, nil)
+      nil
+    end
+    # The dialog's own block does nothing: the compiler takes one that answers a Bool for one
+    # the network's thread may call, and reading reaches the whole screen.
+    d = dialog(ui, t("Open API", "API aç"), [place, Kilim.row([file] of Widget)] of Widget, description: t("OpenAPI 3 or Swagger 2, as JSON or YAML. The address of the server is enough if it keeps its description in one of the usual places.", "OpenAPI 3 ya da Swagger 2, JSON veya YAML. Sunucu tanımını bilinen yerlerden birinde tutuyorsa yalnızca adresini yazman yeter."), action: t("Open", "Aç"), cancel: t("Cancel", "Vazgeç"), width: 420_f32) { false }
+    d.action.on_click = -> { (f = go) ? f.call(place.text) : nil }
+    ui.focus(place)
+  end
+
+  # False while another request is under way.
+  pub def read_from(address : String, into : Folder?) : Bool
+    return false if @sent
+    a = full_url(address)
+    list = [a]
+    unless [".json", ".yaml", ".yml"].any? { |x| a.downcase.ends_with?(x) }
+      PLACES.each { |p| list << a.rstrip('/') + p }
+      PLACES.each { |p| list << origin(a) + p }
+    end
+    @places = list.uniq
+    @tried.clear
+    @read_into = into
+    read_next
+    true
+  end
+
+  def read_next : Nil
+    if @places.empty?
+      return toast(t("No API description found there", "Orada API tanımı bulunamadı"), true)
+    end
+    at = @places.shift
+    @tried << at
+    launch(Sent.new(next_id, Ask.new("GET", at, "Accept: application/json, application/yaml, */*", ""), Errand::Read))
+    tell(t("Reading #{at}", "Okunuyor: #{at}"), "")
+  end
+
+  def heard_read(n : News) : Nil
+    f = n.answer.status == 200 ? folder_from(n.answer.text, n.sent.ask.url) : nil
+    return take(f) if f
+    # A page that shows the API says where its description is.
+    found = links_in(n.answer.text, n.sent.ask.url).reject { |x| @tried.includes?(x) }
+    @places = (found + @places).uniq
+    read_next
+  end
+
+  pub def read_file(path : String) : Nil
+    text = File.read?(path)
+    f = text.is_a?(String) ? folder_from(text, path) : nil
+    return toast(t("That file is no OpenAPI or Swagger description", "Bu dosya bir OpenAPI ya da Swagger tanımı değil"), true) unless f
+    take(f)
+  end
+
+  def read_again : Nil
+    return unless f = @page.folder
+    if f.source.includes?("://")
+      read_from(f.source, f)
+    else
+      @read_into = f
+      read_file(f.source)
+      @read_into = nil
+    end
+  end
+
+  # A folder just read: a new one, or the news for one there is.
+  def take(fresh : Folder) : Nil
+    if (old = @read_into) && @store.folder(old.id)
+      merge(old, fresh)
+      @store.number
+      settle
+      f = old
+    else
+      f = @store.add(fresh)
+    end
+    @read_into = nil
+    @dirty = true
+    tell("", "") unless @sent
+    open_folder(f)
+    refresh
+    toast(t("#{f.name}: #{f.routes.size} requests", "#{f.name}: #{f.routes.size} istek"), false)
+  end
+
+  # -- sending --
+
+  def next_id : Int32
+    @count += 1
+  end
+
+  def launch(s : Sent) : Nil
+    @sent = s
+    @send.text = t("Cancel", "İptal et")
+    @panel.run.text = @send.text if s.errand.code?
+    @on_send.call(s)
+  end
+
+  pub def submit : Nil
+    return if @sent || @open.empty?
+    a = prepare(@folder, @route)
+    return tell(a.why, "bad") if a.is_a?(Refused)
+    ship(@folder, @route, a)
+    @verdict.text = ""
+    tell_waiting
+  end
+
+  def ship(f : Folder?, r : Route, a : Ask) : Nil
+    @sent_folder = f
+    @sent_route = r
+    launch(Sent.new(next_id, a))
+  end
+
+  pub def cancel : Nil
+    return unless s = @sent
+    here = waits_here?
+    @on_cancel.call(s.id)
+    landed
+    return @panel.tell(t("Cancelled", "İptal edildi")) if s.errand.code?
+    @places.clear
+    if r = @run
+      stop_run(r, t("cancelled", "iptal edildi"))
+    end
+    tell(t("Cancelled. The server may have got it all the same.", "İptal edildi. İstek sunucuya ulaşmış olabilir."), "") if here
+  end
+
+  def landed : Nil
+    @sent = nil
+    @send.text = t("Send", "Gönder")
+    @panel.run.text = t("Run", "Çalıştır")
+  end
+
+  pub def hear(n : News) : Nil
+    return heard_check(n) if n.sent.errand.check?
+    # One that was cancelled may still come in.
+    return unless (s = @sent) && s.id == n.sent.id
+    landed
+    return heard_read(n) if s.errand.read?
+    return @panel.tell(n.answer.text) if s.errand.code?
+    if s.pause > 0
+      if r = @run
+        go_on(r)
+      end
+      return
+    end
+    heard_answer(s, n.answer)
+  end
+
+  def heard_answer(s : Sent, a : Answer) : Nil
+    return unless r = @sent_route
+    f = @sent_folder
+    turn = Turn.new(s.id, f ? f.id : 0, copy_of(r), s.ask, a)
+    @open.each { |x| x.turn = turn if same?(x.route, r) }
+    @turns = [turn] + @turns.first(KEPT - 1)
+    keep_tokens(f, s.ask, a) if f
+    refresh
+    @past.choose(s.id)
+    if same?(r, @route)
+      present(s.ask, a)
+    end
+    if run = @run
+      heard_step(run, s.ask, a)
+    elsif a.status == 200 && r == @route && description?(a.text)
+      offer(a.text, s.ask.url)
+    end
+  end
+
+  def copy_of(r : Route) : Route
+    Route.from_json(r.to_json)
+  end
+
+  # An answer that is itself an API description.
+  def offer(text : String, url : String) : Nil
+    toast(t("This is an API description", "Bu bir API tanımı"), false, t("Open as a folder", "Klasör olarak aç"), -> do
+      f = folder_from(text, url)
+      f ? take(f) : toast(t("No API description found there", "Orada API tanımı bulunamadı"), true)
+      nil
+    end)
+  end
+
+  # Tokens in the answer become variables of the folder.
+  def keep_tokens(f : Folder, ask : Ask, a : Answer) : Nil
+    return unless f.catches && a.status >= 200 && a.status < 300 && ours?(ask.url, f.vars)
+    all = tokens_in(a).reject { |x| value_of(f.vars, x[0]) == x[1] }
+    return if all.empty?
+    all.each { |x| f.vars = with_value(f.vars, x[0], x[1]) }
+    f.auth = "Authorization: Bearer {{token}}" if f.auth.strip.empty?
+    @page.show(f) if f == @page.folder
+    touch
+    names = all.map { |x| x[0] }.join(", ")
+    toast(t("Set from the answer: #{names}", "Yanıttan alındı: #{names}"), false)
+  end
+
+  # -- commands --
+
+  pub def run_named(name : String) : Nil
+    return unless f = @page.folder
+    return toast(t("Another request is under way", "Süren başka bir istek var"), true) if @sent
+    return unless c = commands(f).find { |x| x.name == name }
+    @page.look_at(2)
+    @page.cards.turn_named(name)
+    return @page.tell("✗ #{c.wrong}") unless c.wrong.empty?
+    r = Run.new(f, c)
+    @run = r
+    go_on(r)
+  end
+
+  def go_on(r : Run) : Nil
+    while s = r.command.steps[r.at]?
+      r.at += 1
+      case s.kind
+      in StepKind::Wait
+        note(r, "· wait #{s.ms}")
+        next if s.ms == 0
+        return launch(Sent.new(next_id, Ask.new("GET", "", "", ""), pause: s.ms))
+      in StepKind::Set
+        v = s.value.starts_with?("$") ? at_path(r.last, s.value) : s.value
+        return stop_run(r, t("the answer has no #{s.value}", "yanıtta #{s.value} yok")) unless v
+        r.folder.vars = with_value(r.folder.vars, s.name, v)
+        @page.show(r.folder) if r.folder == @page.folder
+        touch
+        note(r, "✓ #{s.name} = #{cut(v)}")
+      in StepKind::Send
+        return stop_run(r, t("that request is gone", "o istek artık yok")) unless route = r.folder.routes.find { |x| x.id == s.route }
+        one = copy_of(route)
+        one.fields.each { |f| f.value = s.given[f.name] if f.place == "path" && s.given.has_key?(f.name) }
+        a = prepare(r.folder, one)
+        return stop_run(r, "#{one.method} #{path_of(one.url)}: #{a.why}") if a.is_a?(Refused)
+        return ship(r.folder, one, a)
+      end
+    end
+    note(r, t("Done", "Bitti"))
+    @run = nil
+  end
+
+  def heard_step(r : Run, ask : Ask, a : Answer) : Nil
+    line = "#{ask.method} #{path_of(ask.url)}  #{a.status == 0 ? a.text : "#{a.status}  ·  #{a.ms} ms"}"
+    return stop_run(r, line) unless good?(ask, a)
+    r.last = a.text
+    note(r, "✓ #{line}")
+    go_on(r)
+  end
+
+  def stop_run(r : Run, why : String) : Nil
+    note(r, "✗ #{why}")
+    @run = nil
+  end
+
+  def note(r : Run, line : String) : Nil
+    r.log << line
+    @page.tell("#{r.command.name}\n#{r.log.join("\n")}")
+  end
+
+  def present(ask : Ask, a : Answer) : Nil
+    write_answer(a.text, a.headers)
+    all = judge(ask.rules, a)
+    @judged.text = all.empty? ? t("This request has no rules.", "Bu isteğin kuralı yok.") : all.map { |v| v.line }.join("\n")
+    passed = all.count { |v| v.ok }
+    @verdict.text = all.empty? ? "" : t("#{passed}/#{all.size} rules", "#{passed}/#{all.size} kural")
+    paint(@verdict, passed == all.size ? "ok" : "bad")
+    return tell_waiting if waits_here?
+    a.status == 0 ? tell(t("No answer", "Yanıt alınamadı"), "bad") : tell(told(a), a.status < 400 ? "ok" : "bad")
+  end
+
+  def write_answer(text : String, headers : String) : Nil
+    @answer.text = text
+    @answer.language = language_of(text)
+    tell_flaw(@answer, @answer_flaw, text)
+    @answer_headers.text = headers
+    @answer_headers.language = Language::Plain
+    selected
+  end
+
+  # As it was sent then; a saved request keeps what it has now.
+  def bring_back(id : Int32) : Nil
+    return unless turn = @turns.find { |x| x.id == id }
+    if i = @open.index { |x| x.from == id && !x.edited }
+      return pick_tab(i)
+    end
+    r = copy_of(turn.route)
+    r.id = 0
+    show_route(@store.folder(turn.folder), r, id)
+    @open[@at].turn = turn
+    present(turn.ask, turn.answer)
+    look(Page::Request)
+  end
+
+  def tell_waiting : Nil
+    tell(t("Waiting…", "Bekleniyor…"), "") if (s = @sent) && !s.errand.read?
+  end
+
+  def tell(text : String, look : String) : Nil
+    @status.text = text
+    paint(@status, look)
+  end
+
+  def paint(l : Label, look : String) : Nil
+    ["ok", "bad", "muted"].each { |c| l.remove_class(c) }
+    l.add_class(look.empty? ? "muted" : look)
+  end
+
+  # A new request is saved; a saved one is watched, or no longer.
+  pub def save : Nil
+    return if @open.empty?
+    return watch(@route) if @route.id != 0
+    return tell(t("The address is empty.", "Adres boş."), "bad") if @route.url.strip.empty?
+    f = @folder || @store.own
+    f.routes << @route
+    @store.number
+    show_folder_of(f)
+    @dirty = true
+    refresh
+    @tree.choose(@route.id)
+    toast(t("Saved in #{f.name}", "#{f.name} klasörüne kaydedildi"), false)
+  end
+
+  def show_folder_of(f : Folder) : Nil
+    f.open = true
+    @folder = f
+    @seen = f
+    if now = @open[@at]?
+      now.folder = f
+    end
+    @page.show(f)
+    name_folder
+    name_save
+    tell_target
+  end
+
+  pub def watch(r : Route) : Nil
+    return unless r.safe?
+    r.watched = !r.watched
+    @dirty = true
+    name_save
+    refresh
+    toast(r.watched ? t("Added to the Checks page", "Yokla sayfasına eklendi") : t("No longer on the Checks page", "Yokla sayfasından çıkarıldı"), false)
+  end
+
+  # Each watched request with its folder.
+  def watched_ones : Array(Tuple(Folder, Route))
+    all = [] of Tuple(Folder, Route)
+    @store.folders.each { |f| f.routes.each { |r| all << {f, r} if r.watched } }
+    all
+  end
+
+  pub def check_all : Nil
+    check(watched_ones)
+  end
+
+  def check(some : Array(Tuple(Folder, Route))) : Nil
+    return if @waiting > 0
+    list = [] of Sent
+    some.each do |f, r|
+      a = r.safe? ? prepare(f, r) : nil
+      list << Sent.new(r.id, a, Errand::Check) if a.is_a?(Ask)
+    end
+    return if list.empty?
+    @waiting = list.size
+    refresh
+    @on_round.call(List(Sent).new(list))
+  end
+
+  # Called every second, with a clock that only goes on and the time since 1970.
+  pub def tick(now_s : Int64, unix : Int64) : Nil
+    if @said_for > 0 && (@said_for -= 1) == 0
+      unsay
+    end
+    write
+    fit_panel
+    @page.auth.tell_token(unix)
+    pause = EVERY[@every.selected]
+    return if pause == 0 || @waiting > 0 || now_s - @checked_at < pause
+    @checked_at = now_s
+    check_all
+  end
+
+  def heard_check(n : News) : Nil
+    @waiting -= 1
+    if found = @store.route(n.sent.id)
+      r = found[1]
+      before = r.beats.last?
+      ok = good?(n.sent.ask, n.answer)
+      r.add(ok, n.answer)
+      if before && before.ok != ok
+        toast(ok ? t("Back again: #{n.sent.ask.url}", "Yeniden iyi: #{n.sent.ask.url}") : t("Not well: #{n.sent.ask.url}", "Sorun var: #{n.sent.ask.url}"), !ok)
+      end
+    end
+    refresh
+  end
+
+  pub def refresh : Nil
+    grow
+    @past.fill(@turns.map { |x| Line.new(x.id, x.ask.method, bare(x.ask.url), x.answer.status == 0 ? t("no answer", "yanıt yok") : "#{x.answer.status}  ·  #{x.answer.ms} ms", good?(x.ask, x.answer)) })
+    all = watched_ones
+    @watched.fill(all.map { |f, r| Line.new(r.id, r.method, "#{f.name}  #{r.url.starts_with?("{{") ? path_of(r.url) : bare(r.url)}", beats_note(f, r), (b = r.beats.last?) ? b.ok : nil, r.beats) })
+    @tab_checks.text = t("Checks (#{all.size})", "Yokla (#{all.size})")
+    @check_button.disabled = @waiting > 0 || all.empty?
+    @check_button.text = @waiting > 0 ? t("Checking…", "Yoklanıyor…") : t("Check now", "Şimdi yokla")
+    known = all.map { |x| x[1] }.select { |r| !r.beats.empty? }
+    bad = known.count { |r| !r.beats.last.ok }
+    @summary.text = known.empty? ? "" : t("#{known.size - bad} well, #{bad} not", "#{known.size - bad} iyi, #{bad} sorunlu")
+    paint(@summary, bad > 0 ? "bad" : "ok")
+    kept = 0
+    @store.folders.each { |f| kept += f.routes.size }
+    @counts.text = t("Folders: #{@store.folders.size}, requests: #{kept}, sent: #{@turns.size}", "#{@store.folders.size} klasör, #{kept} istek, #{@turns.size} gönderildi")
+  end
+
+  def beats_note(f : Folder, r : Route) : String
+    # Its method may have been changed since.
+    return t("Not checked by itself, it may change something", "Kendiliğinden yoklanmaz, bir şeyi değiştirebilir") unless r.safe?
+    a = prepare(f, r)
+    return a.why if a.is_a?(Refused)
+    return t("Not checked yet", "Henüz yoklanmadı") unless b = r.beats.last?
+    good = r.beats.count { |x| x.ok }
+    last = b.status == 0 ? t("no answer", "yanıt yok") : "#{b.status}  ·  #{b.ms} ms"
+    "#{last}  ·  #{t("#{good} of #{r.beats.size} well", "#{r.beats.size} yoklamanın #{good} tanesi iyi")}"
+  end
+
+  def past_menu : Array(MenuItem)
+    return [] of MenuItem unless (l = @past.chosen) && (turn = @turns.find { |x| x.id == l.id })
+    [
+      Kilim.menu_item(t("Open", "Aç"), -> { bring_back(turn.id) }, "Enter"),
+      Kilim.menu_item(t("Copy as cURL", "cURL olarak kopyala"), -> { copy_ask(turn.ask) }),
+    ]
+  end
+
+  def watched_menu : Array(MenuItem)
+    return [] of MenuItem unless (l = @watched.chosen) && (found = @store.route(l.id))
+    f, r = found
+    rows = [Kilim.menu_item(t("Open", "Aç"), -> { open_route(r.id) }, "Enter")]
+    rows << Kilim.menu_item(t("Check this one", "Bunu yokla"), -> { check([found]) }) if r.safe?
+    rows << Kilim.menu_item(t("Copy as cURL", "cURL olarak kopyala"), -> { copy_curl(f, r) })
+    rows << Kilim.menu_separator
+    rows << Kilim.menu_item(t("Do not watch", "Yoklama"), -> { r.watched = false; @dirty = true; name_save; refresh })
+    rows
+  end
+
+  def copy_curl(f : Folder?, r : Route) : Nil
+    a = prepare(f, r)
+    a.is_a?(Ask) ? copy_ask(a) : tell(a.why, "bad")
+  end
+
+  def copy_ask(a : Ask) : Nil
+    copy_text(curl(a), t("Copied, for Git Bash and other POSIX shells", "Kopyalandı, Git Bash ve benzeri kabuklar için"))
+  end
+
+  def copy_text(text : String, said : String) : Nil
+    return unless ui = @ui
+    ui.clipboard.set(text)
+    toast(said, false)
+  end
+
+  def focus(w : Widget) : Nil
+    if ui = @ui
+      ui.focus(w)
+    end
+  end
+
+  # Told in the status bar, where it covers nothing; the action is there as long.
+  def toast(text : String, bad : Bool, action : String = "", back : (-> Nil)? = nil) : Nil
+    @said.text = "#{text.size > 70 ? "#{text.chars.first(69).join}…" : text}  ×"
+    @said.spoken_name = "#{text}, #{t("Close", "Kapat")}"
+    bad ? @said.add_class("bad") : @said.remove_class("bad")
+    @said_action.text = action
+    @said_back = back
+    @said_for = bad || back ? 10 : 5
+    show_said(true)
+    # For a screen reader.
+    if (u = @ui).is_a?(Ui) && (f = u.announcer)
+      f.call(text)
+    end
+  end
+
+  pub def tell_not_kept : Nil
+    toast(t("Could not be written to the disk", "Diske yazılamadı"), true)
+  end
+
+  def show_said(on : Bool) : Nil
+    @said.visible = on
+    @said_action.visible = on && !@said_back.nil?
+    @counts.visible = !on
+  end
+
+  pub def unsay : Nil
+    @said_for = 0
+    @said_back = nil
+    show_said(false)
+  end
+
+  def act_on_said : Nil
+    back = @said_back
+    unsay
+    back ? back.call : nil
+  end
+
+  pub def find_next : Nil
+    @answer.find_next(@search.text) unless @search.text.empty?
+  end
+
+  def link(what : String, address : String) : Button
+    b = button(address, ButtonVariant::Ghost) { browse(address) }
+    b.add_class("link")
+    b.spoken_name = "#{what}: #{address}"
+    b
+  end
+
+  def browse(address : String) : Nil
+    if ui = @ui
+      ui.open_url("https://#{address}")
+    end
+  end
+
+  pub def about : Nil
+    return unless ui = @ui
+    rows = [{t("Developer", "Geliştirici"), SITE}, {t("Source code", "Kaynak kod"), REPO}, {t("Language", "Dil"), IYI}, {t("Interface", "Arayüz"), KILIM}, {t("Look", "Görünüm"), WINLOOK}].map do |what, address|
+      title = Kilim.label(what, muted: true)
+      title.sizing = Kilim.fixed(80)
+      Kilim.row([title, link(what, address)] of Widget).as(Widget)
+    end
+    d = dialog(ui, "Yokla #{VERSION}", [Kilim.column(rows, spacing: 6)] of Widget, description: t("Opens OpenAPI and Swagger descriptions as folders of requests, keeps their variables and tokens, runs short commands and keeps an eye on the addresses you watch. Written in iyi with the kilim GUI library. MIT license.", "OpenAPI ve Swagger tanımlarını istek klasörü olarak açar, değişkenlerini ve token'larını tutar, kısa komutları çalıştırır ve seçtiğin adresleri yoklar. iyi diliyle, kilim arayüz kitaplığı kullanılarak yazıldı. MIT lisanslı."), action: t("OK", "Tamam"), cancel: "", width: 400_f32) { true }
+    ui.focus(d.action)
+  end
+end
+
+def told(a : Answer) : String
+  size = a.bytes < 1024 ? "#{a.bytes} B" : "#{a.bytes // 1024} KB"
+  "#{a.status} #{a.reason}  ·  #{a.ms} ms  ·  #{size}"
+end
+
+# The address without what every one of them begins with.
+def bare(url : String) : String
+  u = url.strip
+  u.starts_with?("https://") ? u.partition("://")[2] : u
+end
+
+pub STYLE = <<-CSS
+  label.ok
+    color accent
+    font-weight bold
+
+  label.bad
+    color danger-text
+    font-weight bold
+
+  label.place
+    font-weight bold
+
+  panel.way
+    padding 8 8 10 10
+    gap 8
+    border 1 border
+    radius 4
+
+  button.on
+    background row-selected
+    radius 0
+
+  tabs::tab
+    radius 0
+
+  tabs::tab:selected
+    background transparent
+
+  tabs::indicator
+    width 9999
+    radius 0
+
+  button.flaw
+    color danger-text
+
+  button.said
+    height 18
+    padding 0 5
+    font-weight bold
+
+  button.said.bad
+    color danger-text
+
+  button.link
+    height 18
+    padding 0 5
+    color accent
+  CSS

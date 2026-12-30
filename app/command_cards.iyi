@@ -1,0 +1,237 @@
+# The short commands of a folder, each one opening to its steps. What is built here is the
+# text app/commands reads.
+
+module app/command_cards
+
+import std/text
+import github.com/tuntii/kilim
+import github.com/tuntii/kilim/kilim/box::{Box}
+import github.com/tuntii/kilim/kilim/label::{Label}
+import github.com/tuntii/kilim/kilim/textbox::{Textbox}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import app/build::{path_names}
+import app/commands::{commands, step, path_of, Step, StepKind}
+import app/lang::{t}
+import app/middle::{middle}
+import app/model::{Folder, Route}
+import github.com/hakansen/kilim-winlook/ui/button::{button, ButtonVariant}
+import github.com/hakansen/kilim-winlook/ui/icon::{icon_button, CLOSE}
+
+# Segoe MDL2 Assets: ChevronDown, ChevronRight, Play.
+DOWN = 0xE70D
+RIGHT = 0xE76C
+PLAY = 0xE768
+
+class Draft
+  property name : String
+  # Each as it is written: "GET /me", "set id = $.id", "wait 500".
+  property steps : Array(String)
+  # A line that is no command: not shown, but kept.
+  getter raw : String
+
+  def initialize(@name : String, @steps : Array(String), @raw : String = "")
+  end
+end
+
+pub class CommandCards
+  getter column : Box
+  getter boxes : Array(Textbox) = [] of Textbox
+  # Gets the command's name.
+  property on_run : (String -> Nil)? = nil
+  @folder : Folder? = nil
+  @seen : String = ""
+  @drafts : Array(Draft) = [] of Draft
+  @open : Draft? = nil
+  @wrong : Label
+
+  def initialize(@on_change : -> Nil)
+    @column = Kilim.column([] of Widget, spacing: 8, style: "padding 10 12 10 10")
+    @wrong = Kilim.label("")
+  end
+
+  pub def show(f : Folder) : Nil
+    @folder = f
+    now = state(f)
+    return if now == @seen
+    @seen = now
+    was = (o = @open) ? o.name : ""
+    @drafts = f.commands.split('\n').reject { |l| l.strip.empty? }.map do |l|
+      name, colon, rest = l.partition(':')
+      if colon.empty? || name.strip.empty? || l.strip.starts_with?("#")
+        Draft.new("", [] of String, l)
+      else
+        Draft.new(name.strip, rest.split(" > ").map { |s| s.strip }.reject { |s| s.empty? })
+      end
+    end
+    shown = @drafts.select { |d| d.raw.empty? }
+    @open = shown.find { |d| d.name == was } || (shown.size == 1 ? shown[0] : nil)
+    build
+  end
+
+  # The requests to choose from are part of it.
+  def state(f : Folder) : String
+    "#{f.id} #{f.routes.size}\n#{f.commands}"
+  end
+
+  def build : Nil
+    return unless f = @folder
+    @column.clear
+    @boxes.clear
+    @column.add(Kilim.label(t("Sends several requests one after the other. It stops at the first one that does not go well.", "Birkaç isteği art arda gönderir. İyi gitmeyen ilk istekte durur."), wrap: true, muted: true))
+    @drafts.each { |d| @column.add(card(f, d)) if d.raw.empty? }
+    @column.add(Kilim.row([button(t("+ New command", "+ Yeni komut"), ButtonVariant::Outline) { add }] of Widget))
+    tell_wrong
+  end
+
+  def card(f : Folder, d : Draft) : Widget
+    open = d == @open
+    head = [icon_button(open ? DOWN : RIGHT, open ? t("Close #{d.name}", "Kapat: #{d.name}") : t("Open #{d.name}", "Aç: #{d.name}")) { turn(d) }] of Widget
+    if open
+      head << box(d.name, t("Name of the command", "Komutun adı")) { |s| d.name = s.gsub(":", "").strip; nil }
+    else
+      name = Kilim.label(d.name, classes: "place")
+      steps = Kilim.label(d.steps.join("  →  "), muted: true)
+      steps.sizing = Kilim.fill
+      head << name << steps
+    end
+    head << button(t("Run", "Çalıştır"), ButtonVariant::Primary) { run(d) }
+    head << icon_button(CLOSE, t("Remove #{d.name}", "Sil: #{d.name}")) { remove(d) }
+    all = [middle(head)] of Widget
+    if open
+      d.steps.size.times { |i| all << step_row(f, d, i) }
+      @wrong = Kilim.label("", classes: "bad", wrap: true)
+      all << @wrong
+      all << Kilim.row([button(t("+ Add a step", "+ Adım ekle"), ButtonVariant::Outline) { d.steps << first_step(f); again }] of Widget)
+    end
+    Kilim.panel(all, classes: "way")
+  end
+
+  def step_row(f : Folder, d : Draft, i : Int32) : Widget
+    text = d.steps[i]
+    word, _, rest = text.partition(' ')
+    kind = word == "set" ? 1 : word == "wait" ? 2 : 0
+    number = Kilim.label("#{i + 1}.", muted: true)
+    number.sizing = Kilim.fixed(20_f32)
+    pick = Kilim.dropdown([t("Send a request", "İstek gönder"), t("Set a variable", "Değişkene yaz"), t("Wait", "Bekle")], kind, on_change: ->(n : Int32) { d.steps[i] = n == 1 ? "set id = $.id" : n == 2 ? "wait 500" : first_step(f); again; nil }, sizing: Kilim.fixed(140_f32))
+    pick.spoken_name = t("Step #{i + 1}", "#{i + 1}. adım")
+    all = [number, pick] of Widget
+    case kind
+    when 1
+      name, _, value = rest.partition('=')
+      name = name.strip
+      value = value.strip
+      a = box(name, t("Variable", "Değişken")) { |s| name = s.gsub("=", "").strip; d.steps[i] = "set #{name} = #{value}"; nil }
+      a.sizing = Kilim.fixed(130_f32)
+      b = box(value, t("$.id of the last answer, or a text", "Son yanıttan $.id, ya da bir metin")) { |s| value = s.strip; d.steps[i] = "set #{name} = #{value}"; nil }
+      all << a << Kilim.label("=", muted: true) << b
+    when 2
+      a = box(rest.strip, "500") { |s| d.steps[i] = "wait #{s.strip}"; nil }
+      a.sizing = Kilim.fixed(130_f32)
+      all << a << Kilim.label("ms", muted: true) << Kilim.row(sizing: Kilim.fill)
+    else
+      send_cells(f, d, i, all)
+    end
+    all << icon_button(CLOSE, t("Remove step #{i + 1}", "#{i + 1}. adımı sil")) { d.steps.delete_at(i); again }
+    middle(all)
+  end
+
+  # The request, and a field for each {name} in its path.
+  def send_cells(f : Folder, d : Draft, i : Int32, all : Array(Widget)) : Nil
+    found = step(f, d.steps[i])
+    at = found.is_a?(Step) ? f.routes.index { |r| r.id == found.route } : nil
+    titles = f.routes.map { |r| title(r) }
+    # One that is gone stays to be seen.
+    titles << d.steps[i] unless at
+    pick = Kilim.dropdown(titles, at || titles.size - 1, on_change: ->(n : Int32) { (r = f.routes[n]?) ? (d.steps[i] = title(r); again) : nil; nil }, sizing: Kilim.fill)
+    pick.spoken_name = t("Request", "İstek")
+    all << pick
+    return unless at && found.is_a?(Step)
+    r = f.routes[at]
+    given = found.given.dup
+    path_names(r.url).each do |name|
+      b = box(given[name]? || "", name) do |s|
+        s.strip.empty? ? given.delete(name) : (given[name] = s.strip)
+        path = path_of(r.url)
+        given.each { |k, v| path = path.gsub("{#{k}}", v) }
+        d.steps[i] = "#{r.method} #{path}"
+        nil
+      end
+      b.sizing = Kilim.fixed(110_f32)
+      all << b
+    end
+  end
+
+  def title(r : Route) : String
+    "#{r.method} #{path_of(r.url)}"
+  end
+
+  def first_step(f : Folder) : String
+    (r = f.routes[0]?) ? title(r) : "wait 500"
+  end
+
+  def box(value : String, hint : String, &on : String -> Nil) : Textbox
+    b = Kilim.textbox(hint, on_change: ->(s : String) { on.call(s.gsub(" > ", ">")); changed; nil })
+    b.text = value
+    b.spoken_name = hint
+    @boxes << b
+    b
+  end
+
+  def changed : Nil
+    return unless f = @folder
+    f.commands = @drafts.map { |d| d.raw.empty? ? "#{d.name.empty? ? t("command", "komut") : d.name}: #{d.steps.join(" > ")}" : d.raw }.join("\n")
+    @seen = state(f)
+    tell_wrong
+    @on_change.call
+  end
+
+  def again : Nil
+    build
+    changed
+  end
+
+  def tell_wrong : Nil
+    return unless (f = @folder) && (d = @open)
+    c = commands(f).find { |x| x.name == d.name }
+    @wrong.text = c ? c.wrong : ""
+    @wrong.visible = !@wrong.text.empty?
+  end
+
+  # Opens the one that is about to run.
+  pub def turn_named(name : String) : Nil
+    d = @drafts.find { |x| x.raw.empty? && x.name == name }
+    turn(d) if d && d != @open
+  end
+
+  def turn(d : Draft) : Nil
+    @open = d == @open ? nil : d
+    build
+  end
+
+  def run(d : Draft) : Nil
+    if go = @on_run
+      go.call(d.name)
+    end
+  end
+
+  def remove(d : Draft) : Nil
+    @drafts.delete(d)
+    @open = nil if d == @open
+    again
+  end
+
+  pub def add : Nil
+    return unless f = @folder
+    first = t("command", "komut")
+    name = first
+    n = 2
+    while @drafts.any? { |d| d.name == name }
+      name = "#{first} #{n}"
+      n += 1
+    end
+    d = Draft.new(name, [first_step(f)])
+    @drafts << d
+    @open = d
+    again
+  end
+end

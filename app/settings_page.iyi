@@ -1,0 +1,50 @@
+# The language, the theme and the size of the window; a choice holds at once.
+
+module app/settings_page
+
+import github.com/tuntii/kilim
+import github.com/tuntii/kilim/kilim/dropdown::{Dropdown}
+import github.com/tuntii/kilim/kilim/widget::{Widget}
+import app/lang::{t}
+import app/middle::{middle}
+import app/settings::{Settings, THEMES, SIZES}
+
+pub class SettingsPage
+  getter root : Widget
+  getter language : Dropdown
+  getter theme : Dropdown
+  getter size : Dropdown
+  property on_change : (-> Nil)? = nil
+
+  def initialize(@settings : Settings)
+    @language = Kilim.dropdown(["English", "Türkçe"], @settings.turkish ? 1 : 0, sizing: Kilim.fixed(200_f32))
+    @language.spoken_name = t("Language", "Dil")
+    @theme = Kilim.dropdown([t("Same as Windows", "Windows ile aynı"), t("Light", "Açık"), t("Dark", "Koyu")], THEMES.index(@settings.theme) || 0, sizing: Kilim.fixed(200_f32))
+    @theme.spoken_name = t("Theme", "Tema")
+    @size = Kilim.dropdown(SIZES.map { |n| "#{n}%" }, SIZES.index(@settings.size) || 0, sizing: Kilim.fixed(200_f32))
+    @size.spoken_name = t("Font size", "Yazı boyutu")
+    title = Kilim.label(t("Settings", "Ayarlar"))
+    title.add_class("title")
+    @root = Kilim.column([
+      title,
+      line(t("Language", "Dil"), @language, ""),
+      line(t("Theme", "Tema"), @theme, ""),
+      line(t("Font size", "Yazı boyutu"), @size, t("Buttons and rows grow with it.", "Düğmeler ve satırlar da birlikte büyür.")),
+    ] of Widget, spacing: 12, sizing: Kilim.fill, style: "padding 8 12 10 12")
+    @language.on_change = ->(i : Int32) { @settings.turkish = i == 1; tell; nil }
+    @theme.on_change = ->(i : Int32) { @settings.theme = THEMES[i]; tell; nil }
+    @size.on_change = ->(i : Int32) { @settings.size = SIZES[i]; tell; nil }
+  end
+
+  def line(name : String, choice : Widget, note : String) : Widget
+    l = Kilim.label(name)
+    l.sizing = Kilim.fixed(110_f32)
+    middle([l, choice, Kilim.label(note, muted: true)] of Widget)
+  end
+
+  def tell : Nil
+    if f = @on_change
+      f.call
+    end
+  end
+end

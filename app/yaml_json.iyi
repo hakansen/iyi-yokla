@@ -1,0 +1,42 @@
+# YAML as JSON, so that one reader does for both.
+
+module app/yaml_json
+
+import std/json::{JSON}
+import std/yaml::{YAML, Any}
+
+pub def json_of(yaml : String) : String?
+  return nil unless doc = YAML.parse?(yaml)
+  String.build { |o| put(o, doc) }
+end
+
+def put(o : String::Builder, v : Any) : Nil
+  if h = v.as_h?
+    o << "{"
+    h.keys.each_with_index do |k, i|
+      o << "," if i > 0
+      # A status code is a number here and a name there.
+      name = k.as_s? || ((n = k.as_i?) ? n.to_s : "#{k.as_bool?}")
+      o << JSON.to_json(name) << ":"
+      put(o, h[k])
+    end
+    o << "}"
+  elsif a = v.as_a?
+    o << "["
+    a.each_with_index do |x, i|
+      o << "," if i > 0
+      put(o, x)
+    end
+    o << "]"
+  elsif s = v.as_s?
+    o << JSON.to_json(s)
+  elsif n = v.as_i?
+    o << n
+  elsif !(b = v.as_bool?).nil?
+    o << b
+  elsif (f = v.as_f?) && f.finite?
+    o << JSON.to_json(f)
+  else
+    o << "null"
+  end
+end
